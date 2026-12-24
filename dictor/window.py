@@ -3,14 +3,20 @@ import sys
 from time import monotonic
 
 import miniaudio
-from PySide6.QtCore import QCoreApplication, QMicrophonePermission, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import QPointF, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 from .audio import AudioSystem, CaptureUnavailable, Player, Recording
 from .files import BITRATE, FORMATS, RATE
+
+if sys.platform == 'darwin':
+    from AVFoundation import (
+        AVAuthorizationStatusAuthorized, AVAuthorizationStatusNotDetermined,
+        AVCaptureDevice, AVMediaTypeAudio,
+    )
 
 STYLE = '''
 QWidget#window { background: #10131c; color: #ecedf3; font-size: 13px; }
@@ -30,7 +36,9 @@ QPushButton, QComboBox { background: #1b2232; color: #edf0f7; border: 1px solid 
 QPushButton:hover, QComboBox:hover { background: #293449; }
 QPushButton:focus, QComboBox:focus { border: 1px solid #aebeff; }
 QPushButton:disabled, QComboBox:disabled { color: #8d97ac; background: #171d29; }
+QComboBox { padding-right: 23px; }
 QComboBox::drop-down { border: 0; width: 23px; }
+QComboBox::down-arrow { image: none; }
 QComboBox QAbstractItemView { background: #20283a; color: #f0f3f9; selection-color: #111827;
                              selection-background-color: #c1ccf6; padding: 4px; }
 QPushButton#record { background: #ff9693; color: #231526; font-size: 16px;
@@ -48,6 +56,21 @@ def styled(widget, key, value):
         widget.style().unpolish(widget)
         widget.style().polish(widget)
         widget.update()
+
+
+class ChevronBox(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor('#aeb9ce'))
+        pen.setWidthF(1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        x, y = self.width() - 13, self.height() / 2
+        middle = QPointF(x, y + 2)
+        painter.drawLine(QPointF(x - 3, y - 1), middle)
+        painter.drawLine(middle, QPointF(x + 3, y - 1))
 
 
 class Meter(QWidget):
@@ -75,6 +98,8 @@ class Meter(QWidget):
 
 
 class DictorWindow(QWidget):
+    permission_answered = Signal(bool)
+
     def __init__(self, audio=None, settings=None, *, ask_permission=True):
         super().__init__()
         self.audio = audio or AudioSystem()
@@ -83,6 +108,7 @@ class DictorWindow(QWidget):
         self.recording = None
         self.player = Player(self.audio)
         self.permission_pending = False
+        self.permission_answered.connect(self._permission_answer, Qt.ConnectionType.QueuedConnection)
         self.closing = False
         self.microphones = {}
         self.preferred_mic = self.settings.value('microphone/id', '', str)
@@ -143,7 +169,7 @@ class DictorWindow(QWidget):
         settings_row.setSpacing(8)
         input_column = QVBoxLayout()
         input_column.setSpacing(5)
-        self.mic_box = QComboBox()
+        self.mic_box = ChevronBox()
         self.mic_box.setMinimumWidth(100)
         self.mic_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.mic_box.setAccessibleName('Микрофон')
@@ -160,7 +186,7 @@ class DictorWindow(QWidget):
         settings_row.addLayout(input_column, 1)
         format_column = QVBoxLayout()
         format_column.setSpacing(5)
-        self.format_box = QComboBox()
+        self.format_box = ChevronBox()
         self.format_box.setAccessibleName('Формат')
         self.format_box.setMinimumWidth(87)
         for extension in FORMATS:
@@ -178,7 +204,7 @@ class DictorWindow(QWidget):
         folder_column.setSpacing(5)
         folder_column.addWidget(QLabel('Папка сохранения'))
         folder_row = QHBoxLayout()
-        self.folder_label = QLabel(objectName='folder')
+        self.folder_label = QLabel(objectName='folder', textFormat=Qt.TextFormat.PlainText)
         self.folder_label.setAccessibleName('Папка сохранения')
         self.folder_label.setMinimumWidth(80)
         self.folder_button = QPushButton('Выбрать…')
@@ -189,7 +215,7 @@ class DictorWindow(QWidget):
         layout.addLayout(folder_column)
 
         actions = QHBoxLayout()
-        self.play_button = QPushButton('▶  Прослушать последнюю')
+        self.play_button = QPushButton('Прослушать последнюю')
         self.play_button.clicked.connect(self._toggle_playback)
         self.open_button = QPushButton('Открыть папку')
         self.open_button.clicked.connect(self._open_folder)
@@ -197,7 +223,7 @@ class DictorWindow(QWidget):
         actions.addWidget(self.open_button)
         layout.addLayout(actions)
 
-        self.status = QLabel(objectName='status', wordWrap=True)
+        self.status = QLabel(objectName='status', wordWrap=True, textFormat=Qt.TextFormat.PlainText)
         self.status.setMinimumHeight(36)
         self.status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         layout.addWidget(self.status)
@@ -225,6 +251,7 @@ class DictorWindow(QWidget):
     def _store_microphone(self):
         self.preferred_mic = self.mic_box.currentData() or ''
         microphone = self.microphones.get(self.preferred_mic)
+        self.mic_box.setToolTip(self.mic_box.currentText())
         self.preferred_name = microphone.name if microphone else ''
         self.settings.setValue('microphone/id', self.preferred_mic)
         self.settings.setValue('microphone/name', self.preferred_name)
@@ -279,25 +306,25 @@ class DictorWindow(QWidget):
         if self.permission_pending:
             return
         if self.ask_permission:
-            app = QCoreApplication.instance()
-            permission = QMicrophonePermission()
-            status = app.checkPermission(permission)
-            if status == Qt.PermissionStatus.Undetermined:
+            status = AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio)
+            if status == AVAuthorizationStatusNotDetermined:
                 self.permission_pending = True
                 self._update_controls()
-                app.requestPermission(permission, self, self._permission_answer)
+                AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+                    AVMediaTypeAudio, self.permission_answered.emit,
+                )
                 return
-            if status != Qt.PermissionStatus.Granted:
+            if status != AVAuthorizationStatusAuthorized:
                 self._permission_error()
                 return
         self._start_recording()
 
-    def _permission_answer(self, result):
+    def _permission_answer(self, allowed):
         self.permission_pending = False
         if self.closing:
             return
         self._update_controls()
-        if result.status() == Qt.PermissionStatus.Granted:
+        if allowed:
             self._start_recording()
         else:
             self._permission_error()
@@ -391,7 +418,7 @@ class DictorWindow(QWidget):
         for control in (self.mic_box, self.format_box, self.refresh_button, self.folder_button):
             control.setEnabled(not busy)
         playing = self.player.device is not None
-        self.play_button.setText('■  Остановить прослушивание' if playing else '▶  Прослушать последнюю')
+        self.play_button.setText('■  Остановить прослушивание' if playing else 'Прослушать последнюю')
         self.play_button.setEnabled(not busy and self.last is not None)
         self.play_button.setToolTip(self.last.name if self.last else '')
 

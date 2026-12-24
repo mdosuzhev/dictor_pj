@@ -15,6 +15,9 @@ from .window import DictorWindow
 
 
 def run(app):
+    if sys.platform == 'darwin':
+        from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
+        assert AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio) in range(4)
     # The null backend supplies silence and opens no microphone or speakers.
     with TemporaryDirectory() as workdir:
         folder = Path(workdir) / 'Дубли для теста'
