@@ -156,8 +156,10 @@ class Recording:
 class Player:
     def __init__(self, audio: AudioSystem):
         self.audio = audio
+        self.path = None
         self.device = None
         self.decoder = None
+        self.paused = False
         self.finish_at = None
         self.error = None
 
@@ -166,6 +168,7 @@ class Player:
         self.error = None
         self.decoder = miniaudio.stream_file(str(path), nchannels=CHANNELS, sample_rate=RATE)
         try:
+            self.path = path
             self.device = self.audio.playback()
             self.device.stop_callback = self._device_stopped
             stream = self._samples()
@@ -176,11 +179,20 @@ class Player:
             raise
 
     def _device_stopped(self) -> None:
+        self.error = miniaudio.MiniaudioError('Output device stopped')
         self.finish_at = monotonic()
+
+    def toggle_pause(self) -> None:
+        if self.path is not None and self.finish_at is None:
+            self.paused = not self.paused
 
     def _samples(self):
         count = yield
         while True:
+            if self.paused:
+                # Let queued output drain while preserving the decoder's position.
+                count = yield bytes(count * CHANNELS * SAMPLE_WIDTH)
+                continue
             try:
                 samples = self.decoder.send(count)
             except StopIteration:
@@ -203,4 +215,6 @@ class Player:
         if self.decoder is not None:
             self.decoder.close()
             self.decoder = None
+        self.path = None
+        self.paused = False
         self.finish_at = None

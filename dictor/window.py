@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from .audio import AudioSystem, CaptureUnavailable, Player, Recording
 from .files import BITRATE, FORMATS, RATE
+from .recordings import RecordingsPanel
 
 if sys.platform == 'darwin':
     from AVFoundation import (
@@ -29,6 +30,14 @@ QLabel#clock { font-size: 40px; font-weight: 600; }
 QLabel#status { color: #bbc5d8; }
 QLabel#status[error="true"] { color: #ffab9d; }
 QFrame#console { background: #1a2030; border: 1px solid #293247; border-radius: 15px; }
+QFrame#recordings { background: #161b28; border: 1px solid #293247; border-radius: 15px; }
+QLabel#recordings-title { font-size: 18px; font-weight: 700; }
+QLabel#recordings-empty, QLabel#playback-state { color: #a4aec1; }
+QListWidget#recording-list { background: transparent; color: #edf0f7; border: none; outline: none; }
+QListWidget#recording-list:item { padding: 7px 6px; border-radius: 6px; }
+QListWidget#recording-list:item:hover { background: #222c41; }
+QListWidget#recording-list:item:selected { background: #2d3954; color: #f2f5ff; }
+QListWidget#recording-list:item:selected:focus { border: 1px solid #91a6e2; }
 QLabel#folder { background: #191e2a; border: 1px solid #31394d; border-radius: 8px;
                 padding: 7px 10px; }
 QPushButton, QComboBox { background: #1b2232; color: #edf0f7; border: 1px solid #343e55;
@@ -116,14 +125,13 @@ class DictorWindow(QWidget):
         documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
         default_folder = Path(documents or Path.home()) / 'Диктофон'
         self.folder = Path(self.settings.value('folder', str(default_folder), str) or default_folder)
-        last = self.settings.value('lastRecording', '', str)
-        self.last = Path(last) if last and Path(last).is_file() else None
         self.setObjectName('window')
         self.setWindowTitle('Диктофон')
-        self.setMinimumWidth(435)
-        self.resize(475, 490)
+        self.setMinimumWidth(680)
+        self.resize(770, 490)
         self.setStyleSheet(STYLE)
         self._layout()
+        self.recordings.set_folder(self.folder)
         self._update_folder()
         self._refresh_microphones()
         self._update_controls()
@@ -133,9 +141,20 @@ class DictorWindow(QWidget):
         self.record_button.setFocus()
 
     def _layout(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(23, 18, 23, 18)
+        columns = QHBoxLayout(self)
+        columns.setContentsMargins(18, 18, 18, 18)
+        columns.setSpacing(18)
+
+        self.recordings = RecordingsPanel()
+        self.recordings.play_button.clicked.connect(self._toggle_playback)
+        self.recordings.stop_button.clicked.connect(self._stop_playback)
+        self.recordings.play_requested.connect(self._play_recording)
+        self.recordings.selection_changed.connect(self._update_playback_controls)
+        columns.addWidget(self.recordings, 2)
+
+        layout = QVBoxLayout()
         layout.setSpacing(12)
+        columns.addLayout(layout, 3)
         heading = QHBoxLayout()
         title = QLabel('Диктофон', objectName='title')
         shortcut = QLabel('F9  ·  запись / стоп')
@@ -215,11 +234,9 @@ class DictorWindow(QWidget):
         layout.addLayout(folder_column)
 
         actions = QHBoxLayout()
-        self.play_button = QPushButton('Прослушать последнюю')
-        self.play_button.clicked.connect(self._toggle_playback)
         self.open_button = QPushButton('Открыть папку')
         self.open_button.clicked.connect(self._open_folder)
-        actions.addWidget(self.play_button, 1)
+        actions.addStretch()
         actions.addWidget(self.open_button)
         layout.addLayout(actions)
 
@@ -227,7 +244,6 @@ class DictorWindow(QWidget):
         self.status.setMinimumHeight(36)
         self.status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         layout.addWidget(self.status)
-        self._status(self.last.name if self.last else '')
 
     def _status(self, message, *, error=False):
         self.status.setText(message)
@@ -283,11 +299,15 @@ class DictorWindow(QWidget):
     def _choose_folder(self):
         start = self.folder if self.folder.is_dir() else self.folder.parent
         selected = QFileDialog.getExistingDirectory(self, 'Папка для записей', str(start))
-        if selected:
-            self.folder = Path(selected)
-            self.settings.setValue('folder', selected)
-            self.settings.sync()
-            self._update_folder()
+        if not selected or self.folder == Path(selected):
+            return
+        self._stop_playback()
+        self.folder = Path(selected)
+        self.settings.setValue('folder', selected)
+        self.settings.sync()
+        self._update_folder()
+        self.recordings.set_folder(self.folder)
+        self._status('')
 
     def _open_folder(self):
         try:
@@ -346,14 +366,30 @@ class DictorWindow(QWidget):
         self._update_controls()
 
     def _toggle_playback(self):
-        if self.player.device is not None:
-            self.player.stop()
-        elif self.last:
-            try:
-                self.player.play(self.last)
-            except (OSError, miniaudio.MiniaudioError):
-                self._status('Не удалось прослушать запись. Проверьте файл и устройство вывода.', error=True)
-        self._update_controls()
+        path = self.recordings.selected
+        if path is not None and path == self.player.path:
+            self.player.toggle_pause()
+            self._update_playback_controls()
+        elif path is not None:
+            self._play_recording(path)
+
+    def _play_recording(self, path):
+        if self.recording is not None or self.permission_pending:
+            return
+        try:
+            if path != self.player.path:
+                self.player.play(path)
+                if self.status.property('error'):
+                    self._status('')
+            elif self.player.paused:
+                self.player.toggle_pause()
+        except (OSError, miniaudio.MiniaudioError):
+            self._status('Не удалось прослушать запись. Проверьте файл и устройство вывода.', error=True)
+        self._update_playback_controls()
+
+    def _stop_playback(self):
+        self.player.stop()
+        self._update_playback_controls()
 
     def _tick(self):
         recording = self.recording
@@ -373,14 +409,11 @@ class DictorWindow(QWidget):
         if self.player.finish_at is not None and monotonic() >= self.player.finish_at:
             if self.player.error:
                 self._status('Воспроизведение прервано. Проверьте устройство вывода.', error=True)
-            self.player.stop()
-            self._update_controls()
+            self._stop_playback()
 
     def _finish_recording(self, result):
         if result.path:
-            self.last = result.path
-            self.settings.setValue('lastRecording', str(result.path))
-            self.settings.sync()
+            self.recordings.refresh(select=result.path)
             prefix = 'Запись прервана. Сохранено: ' if result.interrupted else 'Сохранено: '
             self._status(prefix + result.path.name, error=result.interrupted)
         elif isinstance(result.error, CaptureUnavailable):
@@ -417,10 +450,13 @@ class DictorWindow(QWidget):
         self._update_record_button()
         for control in (self.mic_box, self.format_box, self.refresh_button, self.folder_button):
             control.setEnabled(not busy)
-        playing = self.player.device is not None
-        self.play_button.setText('■  Остановить прослушивание' if playing else 'Прослушать последнюю')
-        self.play_button.setEnabled(not busy and self.last is not None)
-        self.play_button.setToolTip(self.last.name if self.last else '')
+        self._update_playback_controls()
+
+    def _update_playback_controls(self):
+        self.recordings.sync_playback(
+            self.player.path, self.player.paused,
+            self.recording is not None or self.permission_pending,
+        )
 
     def closeEvent(self, event):
         self.closing = True

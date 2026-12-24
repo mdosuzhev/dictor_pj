@@ -1,96 +1,150 @@
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 import traceback
+from unittest.mock import patch
 import wave
 
 import miniaudio
 from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QFileDialog
 
 from .audio import AudioSystem
 from .files import RATE
+from .recordings import PATH_ROLE
 from .window import DictorWindow
+
+
+def wait_for(condition):
+    while not condition():
+        yield
+
+
+def check_window(window, folder, alternate):
+    panel = window.recordings
+
+    def items():
+        return [panel.list.item(index).data(PATH_ROLE) for index in range(panel.list.count())]
+
+    assert not items()
+    assert not panel.play_button.isEnabled()
+    assert window.microphones
+    window.mic_box.setCurrentIndex(1)
+    recorded = []
+    for index, extension in enumerate(('wav', 'mp3')):
+        window.format_box.setCurrentIndex(index)
+        if index == 0:
+            window.record_button.click()
+        else:
+            QTest.keyClick(window, Qt.Key.Key_F9)
+        assert window.recording is not None, window.status.text()
+        yield from wait_for(lambda: window.recording is None or window.recording.frames >= RATE)
+        assert window.recording is not None, window.status.text()
+        if index == 0:
+            QTest.keyClick(window, Qt.Key.Key_F9)
+        else:
+            window.record_button.click()
+        yield from wait_for(lambda: window.recording is None)
+        path = panel.selected
+        assert path is not None and path.suffix == '.' + extension, window.status.text()
+        assert path.name.startswith(f'Запись {index + 1} ')
+        assert path.parent == folder
+        recorded.append(path)
+        assert items() == recorded[::-1]
+
+    wav_path, mp3_path = recorded
+    with wave.open(str(wav_path), 'rb') as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (RATE, 1, 2)
+    mp3 = miniaudio.mp3_get_file_info(str(mp3_path))
+    assert (mp3.sample_rate, mp3.nchannels) == (RATE, 1)
+
+    # Select an earlier take in the list and open it with the pointer.
+    position = panel.list.visualItemRect(panel.list.item(1)).center()
+    QTest.mouseClick(panel.list.viewport(), Qt.MouseButton.LeftButton, pos=position)
+    QTest.mouseDClick(panel.list.viewport(), Qt.MouseButton.LeftButton, pos=position)
+    assert panel.selected == wav_path
+    assert window.player.path == wav_path and window.player.device is not None
+    yield
+    panel.play_button.click()
+    assert window.player.paused and panel.state.text().startswith('Пауза')
+    resume_at = monotonic() + 1.25
+    yield from wait_for(lambda: monotonic() >= resume_at)
+    assert window.player.path == wav_path and window.player.paused
+    panel.play_button.click()
+    assert not window.player.paused and panel.state.text().startswith('Воспроизведение')
+    yield from wait_for(lambda: window.player.path is None)
+
+    panel.list.setCurrentRow(0)
+    panel.play_button.click()
+    assert window.player.path == mp3_path
+    panel.stop_button.click()
+    assert window.player.path is None and not panel.stop_button.isEnabled()
+    panel.play_button.click()
+    assert window.player.path == mp3_path
+
+    alternate_path = alternate / 'Ранее записанный дубль.MP3'
+    shutil.copyfile(mp3_path, alternate_path)
+    with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(alternate)):
+        window.folder_button.click()
+    assert items() == [alternate_path] and panel.selected == alternate_path
+    assert window.player.path is None
+    panel.play_button.click()
+    assert window.player.path == alternate_path
+
+    external_path = alternate / 'Дубль, добавленный снаружи.wav'
+    shutil.copyfile(wav_path, external_path)
+    yield from wait_for(lambda: external_path in items())
+    assert panel.selected == alternate_path
+    assert window.player.path == alternate_path
+    panel.stop_button.click()
 
 
 def run(app):
     if sys.platform == 'darwin':
         from AVFoundation import AVCaptureDevice, AVMediaTypeAudio
         assert AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio) in range(4)
+
     # The null backend supplies silence and opens no microphone or speakers.
     with TemporaryDirectory() as workdir:
         folder = Path(workdir) / 'Дубли для теста'
+        alternate = Path(workdir) / 'Вторая папка'
+        alternate.mkdir()
         settings = QSettings(str(Path(workdir) / 'settings.ini'), QSettings.Format.IniFormat)
         settings.setValue('folder', str(folder))
         audio = AudioSystem([miniaudio.Backend.NULL])
         window = DictorWindow(audio, settings, ask_permission=False)
         window.show()
-        deadline = monotonic() + 15
-        step = 0
-        expected_suffixes = ['.wav', '.mp3']
+        scenario = check_window(window, folder, alternate)
+        done = object()
+        deadline = monotonic() + 20
 
         def advance():
-            nonlocal step
             try:
-                assert monotonic() < deadline, f'Timeout at smoke step {step}: {window.status.text()}'
-                index, action = divmod(step, 4)
-                if index == len(expected_suffixes):
-                    timer.stop()
-                    restored = DictorWindow(audio, settings, ask_permission=False)
-                    assert restored.folder == folder
-                    assert restored.last == window.last
-                    assert restored.format_box.currentData() == 'mp3'
-                    assert restored.preferred_mic == window.preferred_mic
-                    restored.close()
-                    window.close()
-                    app.exit(0)
+                assert monotonic() < deadline, f'Smoke test timeout: {window.status.text()}'
+                if next(scenario, done) is not done:
                     return
-                if action == 0:
-                    assert window.microphones
-                    window.mic_box.setCurrentIndex(1)
-                    window.format_box.setCurrentIndex(index)
-                    if index == 0:
-                        window.record_button.click()
-                    else:
-                        QTest.keyClick(window, Qt.Key.Key_F9)
-                    assert window.recording is not None, window.status.text()
-                elif action == 1:
-                    assert window.recording is not None, window.status.text()
-                    if window.recording.frames < RATE // 5:
-                        return
-                    if index == 0:
-                        QTest.keyClick(window, Qt.Key.Key_F9)
-                    else:
-                        window.record_button.click()
-                elif action == 2:
-                    if window.recording is not None:
-                        return
-                    path = window.last
-                    assert path and path.suffix == expected_suffixes[index], window.status.text()
-                    assert path.name.startswith(f'Запись {index + 1} ')
-                    assert path.parent == folder
-                    if path.suffix == '.wav':
-                        with wave.open(str(path), 'rb') as wav:
-                            assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (RATE, 1, 2)
-                    else:
-                        info = miniaudio.mp3_get_file_info(str(path))
-                        assert (info.sample_rate, info.nchannels) == (RATE, 1)
-                    window.play_button.click()
-                    assert window.player.device is not None, window.status.text()
-                else:
-                    if window.player.device is not None:
-                        return
-                step += 1
+                restored = DictorWindow(audio, settings, ask_permission=False)
+                assert restored.folder == alternate
+                assert restored.recordings.list.count() == 2
+                assert restored.format_box.currentData() == 'mp3'
+                assert restored.preferred_mic == window.preferred_mic
+                restored.close()
             except Exception:
-                timer.stop()
                 if sys.stderr is not None:
                     traceback.print_exc()
                 if window.recording is not None:
                     window.recording.stop()
                     window.recording.thread.join(timeout=3)
+                timer.stop()
                 window.close()
                 app.exit(1)
+                return
+            timer.stop()
+            window.close()
+            app.exit(0)
 
         timer = QTimer(interval=60)
         timer.timeout.connect(advance)

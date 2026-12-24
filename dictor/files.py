@@ -3,6 +3,7 @@ import errno
 from pathlib import Path
 import re
 import shutil
+import stat
 from tempfile import NamedTemporaryFile
 import wave
 
@@ -15,6 +16,24 @@ SAMPLE_WIDTH = 2
 BITRATE = 128
 FORMATS = ('wav', 'mp3')
 TAKE_NAME = re.compile(r'Запись ([0-9]{1,60}) (\d{4}-\d{2}-\d{2})\.(wav|mp3)', re.IGNORECASE)
+
+
+def recording_files(folder: Path) -> list[Path]:
+    recordings = []
+    try:
+        for path in folder.iterdir():
+            if path.suffix.lower()[1:] not in FORMATS:
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                recordings.append((info.st_mtime_ns, path))
+    except FileNotFoundError:
+        return []
+    recordings.sort(key=lambda item: (-item[0], item[1].name.casefold(), item[1].name))
+    return [path for _, path in recordings]
 
 
 def next_number(folder: Path, day: date) -> int:
