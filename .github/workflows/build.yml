@@ -1,0 +1,67 @@
+name: Сборки диктофона
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows x64
+            runner: windows-2025
+            architecture: x64
+            archive: Dictor-Windows-x64.zip
+          - platform: macOS Apple Silicon
+            runner: macos-15
+            architecture: arm64
+            archive: Dictor-macOS-arm64.zip
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.architecture }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Установка зависимостей
+        run: python -m pip install -r requirements-build.txt
+      - name: Тесты WAV, MP3 и имён файлов
+        run: python -m unittest discover -s tests -v
+      - name: Сборка
+        run: python -m PyInstaller --noconfirm Dictor.spec
+      - name: Проверка и упаковка Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath 'dist/Dictor/Dictor.exe' -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($app.ExitCode -ne 0) { throw "Dictor smoke test exited with $($app.ExitCode)" }
+          Compress-Archive -LiteralPath 'dist/Dictor' -DestinationPath '${{ matrix.archive }}'
+      - name: Проверка и упаковка macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bundle='dist/Диктофон.app'
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$bundle/Contents/Info.plist"
+          codesign --verify --deep --strict "$bundle"
+          test "$(lipo -archs "$bundle/Contents/MacOS/Dictor")" = arm64
+          "$bundle/Contents/MacOS/Dictor" --smoke-test
+          ditto -c -k --sequesterRsrc --keepParent "$bundle" '${{ matrix.archive }}'
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,206 @@
+from dataclasses import dataclass
+from datetime import date
+import hashlib
+from pathlib import Path
+import queue
+import sys
+import threading
+from time import monotonic
+
+import miniaudio
+
+from .files import CHANNELS, RATE, SAMPLE_WIDTH, TakeWriter
+
+
+@dataclass(frozen=True)
+class Microphone:
+    key: str
+    name: str
+    device_id: object
+
+
+class AudioSystem:
+    def __init__(self, backends=None):
+        if backends is None:
+            backends = {
+                'win32': [miniaudio.Backend.WASAPI],
+                'darwin': [miniaudio.Backend.COREAUDIO],
+            }.get(sys.platform, [miniaudio.Backend.PULSEAUDIO, miniaudio.Backend.ALSA])
+        self.backends = backends
+
+    def microphones(self) -> list[Microphone]:
+        devices = miniaudio.Devices(self.backends).get_captures()
+        microphones = []
+        for item in devices:
+            identity = bytes(miniaudio.ffi.buffer(item['id']))
+            if sys.platform == 'win32':
+                identity = identity[:128].decode('utf-16-le', errors='surrogatepass').split('\0')[0]
+                identity = identity.encode('utf-16-le', errors='surrogatepass')
+            else:
+                identity = identity.split(b'\0', 1)[0]
+            key = hashlib.sha256(identity).hexdigest()
+            microphones.append(Microphone(key, item['name'], item['id']))
+        return microphones
+
+    def capture(self, microphone: Microphone | None):
+        return miniaudio.CaptureDevice(
+            input_format=miniaudio.SampleFormat.SIGNED16, nchannels=CHANNELS,
+            sample_rate=RATE, buffersize_msec=20, backends=self.backends,
+            device_id=microphone.device_id if microphone else None, app_name='Dictor',
+        )
+
+    def playback(self):
+        return miniaudio.PlaybackDevice(
+            output_format=miniaudio.SampleFormat.SIGNED16, nchannels=CHANNELS,
+            sample_rate=RATE, buffersize_msec=40, backends=self.backends, app_name='Dictor',
+        )
+
+
+@dataclass(frozen=True)
+class RecordingResult:
+    path: Path | None = None
+    interrupted: bool = False
+    error: Exception | None = None
+
+
+class CaptureUnavailable(Exception):
+    pass
+
+
+class Recording:
+    def __init__(self, audio: AudioSystem, microphone: Microphone | None,
+                 folder: Path, file_format: str):
+        self.audio = audio
+        self.microphone = microphone
+        self.folder = folder
+        self.file_format = file_format
+        self.day = date.today()
+        self.stop_requested = threading.Event()
+        self.device_stopped = threading.Event()
+        self.overrun = threading.Event()
+        self.packets = queue.Queue(maxsize=128)
+        self.started = False
+        self.level = 0.0
+        self.frames = 0
+        self.result = None
+        self.thread = threading.Thread(target=self._run, name='dictor-capture')
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_requested.set()
+
+    def _samples(self):
+        while True:
+            samples = yield
+            if not self.stop_requested.is_set() and not self.overrun.is_set() and samples:
+                try:
+                    self.packets.put_nowait(samples)
+                except queue.Full:
+                    self.overrun.set()
+
+    def _run(self) -> None:
+        try:
+            self.result = self._record()
+        except Exception as error:
+            self.result = RecordingResult(error=error)
+
+    def _record(self) -> RecordingResult:
+        with TakeWriter(self.folder, self.day, self.file_format) as writer:
+            if self.stop_requested.is_set():
+                return RecordingResult()
+            try:
+                device = self.audio.capture(self.microphone)
+            except miniaudio.MiniaudioError as error:
+                raise CaptureUnavailable(*error.args) from error
+            with device:
+                if self.stop_requested.is_set():
+                    return RecordingResult()
+                device.stop_callback = self.device_stopped.set
+                samples = self._samples()
+                next(samples)
+                try:
+                    device.start(samples)
+                except miniaudio.MiniaudioError as error:
+                    raise CaptureUnavailable(*error.args) from error
+                self.started = True
+                interrupted = self._capture_packets(writer)
+            while not self.packets.empty():
+                self._write(writer, self.packets.get_nowait())
+            if interrupted and not writer.frames:
+                raise CaptureUnavailable()
+            return RecordingResult(writer.finish(), interrupted)
+
+    def _capture_packets(self, writer: TakeWriter) -> bool:
+        last_packet = monotonic()
+        while not self.stop_requested.is_set():
+            if self.device_stopped.is_set() or self.overrun.is_set():
+                return True
+            try:
+                samples = self.packets.get(timeout=0.05)
+            except queue.Empty:
+                if monotonic() - last_packet > 2.5:
+                    return True
+            else:
+                last_packet = monotonic()
+                self._write(writer, samples)
+        return self.overrun.is_set() or self.device_stopped.is_set()
+
+    def _write(self, writer: TakeWriter, samples) -> None:
+        writer.write(samples.tobytes())
+        self.frames = writer.frames
+        self.level = max(max(samples), -min(samples)) / 32768
+
+
+class Player:
+    def __init__(self, audio: AudioSystem):
+        self.audio = audio
+        self.device = None
+        self.decoder = None
+        self.finish_at = None
+        self.error = None
+
+    def play(self, path: Path) -> None:
+        self.stop()
+        self.error = None
+        self.decoder = miniaudio.stream_file(str(path), nchannels=CHANNELS, sample_rate=RATE)
+        try:
+            self.device = self.audio.playback()
+            self.device.stop_callback = self._device_stopped
+            stream = self._samples()
+            next(stream)
+            self.device.start(stream)
+        except Exception:
+            self.stop()
+            raise
+
+    def _device_stopped(self) -> None:
+        self.finish_at = monotonic()
+
+    def _samples(self):
+        count = yield
+        while True:
+            try:
+                samples = self.decoder.send(count)
+            except StopIteration:
+                if self.finish_at is None:
+                    self.finish_at = monotonic() + 0.15
+                break
+            except miniaudio.MiniaudioError as error:
+                self.error = error
+                self.finish_at = monotonic()
+                break
+            count = yield samples
+        while True:
+            count = yield bytes(count * CHANNELS * SAMPLE_WIDTH)
+
+    def stop(self) -> None:
+        if self.device is not None:
+            self.device.stop_callback = None
+            self.device.close()
+            self.device = None
+        if self.decoder is not None:
+            self.decoder.close()
+            self.decoder = None
+        self.finish_at = None
