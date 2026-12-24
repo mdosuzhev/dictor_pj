@@ -40,8 +40,11 @@ class TakeTests(unittest.TestCase):
         info = miniaudio.mp3_get_file_info(str(mp3))
         self.assertEqual((info.sample_rate, info.nchannels), (RATE, 1))
         self.assertGreater(info.duration, 0.2)
-        decoded = miniaudio.decode_file(str(mp3), nchannels=1, sample_rate=RATE)
-        self.assertGreater(decoded.num_frames, RATE // 5)
+        decoded = miniaudio.stream_file(str(mp3), nchannels=1, sample_rate=RATE)
+        try:
+            self.assertGreater(sum(map(len, decoded)), RATE // 5)
+        finally:
+            decoded.close()
 
     def test_empty_take_leaves_no_files(self):
         for file_format in ('wav', 'mp3'):

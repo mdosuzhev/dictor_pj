@@ -3,7 +3,10 @@ import sys
 mac = sys.platform == 'darwin'
 analysis = Analysis(['run_dictor.py'], hiddenimports=['_cffi_backend'])
 pyz = PYZ(analysis.pure)
-exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name='Dictor', console=False)
+exe = EXE(
+    pyz, analysis.scripts, [], exclude_binaries=True, name='Dictor', console=False,
+    entitlements_file='macos-entitlements.plist' if mac else None,
+)
 app_dir = COLLECT(exe, analysis.binaries, analysis.datas, name='Dictor')
 if mac:
     app = BUNDLE(

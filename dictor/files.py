@@ -47,7 +47,8 @@ def _publish(source: Path, target: Path) -> None:
         target.hardlink_to(source)
         return
     except OSError as error:
-        if error.errno not in {errno.ENOSYS, errno.ENOTSUP, errno.EPERM, errno.EACCES}:
+        unsupported = error.errno in {errno.ENOSYS, errno.ENOTSUP, errno.EPERM, errno.EACCES}
+        if not unsupported and getattr(error, 'winerror', None) not in {1, 50}:
             raise
 
     # Some removable drives (including exFAT) do not have hard links.

@@ -56,6 +56,8 @@ jobs:
           bundle='dist/Диктофон.app'
           /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$bundle/Contents/Info.plist"
           codesign --verify --deep --strict "$bundle"
+          codesign --display --entitlements :- "$bundle" > "$RUNNER_TEMP/dictor-entitlements.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$RUNNER_TEMP/dictor-entitlements.plist")" = true
           test "$(lipo -archs "$bundle/Contents/MacOS/Dictor")" = arm64
           "$bundle/Contents/MacOS/Dictor" --smoke-test
           ditto -c -k --sequesterRsrc --keepParent "$bundle" '${{ matrix.archive }}'
