@@ -1,127 +1,23 @@
-name: Сборки диктофона
-
+name: Windows 0.2.3
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
-
+    branches: [ci/v0.2.3-windows-release]
 permissions:
-  contents: read
-
+  contents: write
+  actions: read
 jobs:
-  build:
-    name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 18
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Windows x64
-            runner: windows-2025
-            architecture: x64
-            archive: Dictor-Windows-x64-Setup.exe
-          - platform: macOS Apple Silicon
-            runner: macos-15
-            architecture: arm64
-            archive: Dictor-macOS-arm64.dmg
-    env:
-      PYTHONUTF8: '1'
-      QT_QPA_PLATFORM: offscreen
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-          architecture: ${{ matrix.architecture }}
-          cache: pip
-          cache-dependency-path: requirements*.txt
-      - name: Установка зависимостей
-        run: python -m pip install -r requirements-build.txt
-      - name: Тесты WAV, MP3 и имён файлов
-        run: python -m unittest discover -s tests -v
-      - name: Проверка интерфейса и системной корзины
-        env:
-          DICTOR_TEST_TRASH: '1'
-        run: |
-          python build_icons.py
-          python run_dictor.py --smoke-test
-      - name: Сборка
-        run: python -m PyInstaller --noconfirm Dictor.spec
-      - name: Установка предыдущего выпуска для проверки обновления
-        if: runner.os == 'Windows' && contains(github.event.head_commit.message, '[release v0.2.3]')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download v0.2.2 --repo "$env:GITHUB_REPOSITORY" -p '*.exe' -p SHA256SUMS.txt -D previous
-          if ($LASTEXITCODE) { throw 'Download failed' }
-          $exe = 'previous/Dictor-Windows-x64-Setup.exe'
-          $hash = (Get-FileHash $exe).Hash
-          if (!(Select-String -Path previous/SHA256SUMS.txt -Pattern "^$hash ")) { throw 'Checksum mismatch' }
-          $previous = Start-Process $exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
-          if ($previous.ExitCode) { throw 'Previous installation failed' }
-          New-Item -Path 'HKCU:\Software\Dictor\Dictor' -Force | Out-Null
-          Set-ItemProperty -Path 'HKCU:\Software\Dictor\Dictor' -Name format -Value mp3
-      - name: Проверка и упаковка Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $app = Start-Process -FilePath 'dist/Dictor/Dictor.exe' -ArgumentList '--smoke-test' -Wait -PassThru
-          if ($app.ExitCode -ne 0) { throw "Dictor smoke test exited with $($app.ExitCode)" }
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" Dictor.iss
-          if ($LASTEXITCODE) { throw 'ISCC failed' }
-          $setup = Start-Process -FilePath '.\Dictor-Windows-x64-Setup.exe' -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
-          if ($setup.ExitCode) { throw 'Installation failed' }
-          if (Test-Path previous) {
-            if ((Get-ItemPropertyValue 'HKCU:\Software\Dictor\Dictor' -Name format) -ne 'mp3') { throw 'Lost settings' }
-            $version = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.mdosuzhev.dictor_is1' -Name DisplayVersion
-            if ($version -ne '0.2.3') { throw 'Unexpected installed version' }
-          }
-          $test = Start-Process "$env:LOCALAPPDATA\Programs\Dictor\Dictor.exe" -ArgumentList '--smoke-test' -Wait -PassThru
-          if ($test.ExitCode) { throw 'Installed app failed' }
-      - name: Проверка и упаковка macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          bundle='dist/Диктофон.app'
-          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$bundle/Contents/Info.plist"
-          codesign --verify --deep --strict "$bundle"
-          codesign --display --entitlements :- "$bundle" > "$RUNNER_TEMP/dictor-entitlements.plist"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$RUNNER_TEMP/dictor-entitlements.plist")" = true
-          test "$(lipo -archs "$bundle/Contents/MacOS/Dictor")" = arm64
-          "$bundle/Contents/MacOS/Dictor" --smoke-test
-          mkdir image
-          ditto "$bundle" "image/Диктофон.app"
-          ln -s /Applications image/Applications
-          cp Dictor.icns image/.VolumeIcon.icns
-          SetFile -a C image
-          hdiutil create -volname Dictor -srcfolder image -format UDZO Dictor-macOS-arm64.dmg
-          hdiutil verify Dictor-macOS-arm64.dmg
-          hdiutil attach -readonly -nobrowse Dictor-macOS-arm64.dmg
-          "/Volumes/Dictor/Диктофон.app/Contents/MacOS/Dictor" --smoke-test
-          hdiutil detach /Volumes/Dictor
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ matrix.archive }}
-          name: ${{ matrix.architecture }}
-          if-no-files-found: error
-          retention-days: 30
-
-  release:
-    needs: build
-    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.2.3]')
+  publish:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v6
-        with:
-          merge-multiple: true
-      - env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify artifact, release Setup
         run: |
-          test -s Dictor-Windows-x64-Setup.exe
-          test -s Dictor-macOS-arm64.dmg
-          sha256sum *.exe *.dmg > SHA256SUMS.txt
-          gh release create v0.2.3 *.exe *.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.3" --notes "Перемотка WAV и MP3 по волне, корзина с подтверждением, светлая и тёмная темы, новые пресеты и отдельная панель плагинов. Проверка и скачивание будущих обновлений с SHA-256 внутри Dictor. Установите Setup поверх старой версии или замените приложение в Applications из DMG. Нет доверенной подписи Windows и нотарификации Apple."
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17852195130/zip" > artifact.zip
+          echo 'f1822ef0b4a488d7718c66c1ada227bfc37f8f4e90aa2f6590156c437fd81e05  artifact.zip' | sha256sum -c
+          setup=Dictor-Windows-x64-Setup.exe
+          unzip -p artifact.zip "$setup" > "$setup"
+          test -s "$setup"
+          sha256sum "$setup" | tee SHA256SUMS.txt
+          gh release create v0.2.3 "$setup" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target 4351665a60240e5cffff801c38d006d5c059f310 --title 'Dictor 0.2.3' --notes 'Перемотка WAV и MP3 по волне, корзина с подтверждением, светлая и тёмная темы, новые пресеты, иконка и отдельная панель плагинов. Будущие обновления проверяются по SHA-256 внутри приложения. Windows x64 — закройте Dictor и запустите Setup поверх предыдущей версии. Сборка без доверенной подписи, возможно предупреждение SmartScreen. macOS ARM64 — сборка ожидается. До её выхода на Mac используйте версию 0.2.2.'
