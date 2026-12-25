@@ -84,17 +84,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v6
         with:
-          merge-multiple: true
-      - uses: actions/download-artifact@v6
-        with:
-          name: x64
-          run-id: 51792883220
-          github-token: ${{ github.token }}
+          name: arm64
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.2.3 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          test -s Dictor-Windows-x64-Setup.exe
-          test -s Dictor-macOS-arm64.dmg
-          sha256sum *.exe *.dmg > SHA256SUMS.txt
-          gh release create v0.2.3 *.exe *.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target 4351665a60240e5cffff801c38d006d5c059f310 --title "Dictor 0.2.3" --notes "Перемотка WAV и MP3 по волне, корзина с подтверждением, светлая и тёмная темы, новые пресеты и отдельная панель плагинов. Проверка и скачивание будущих обновлений с SHA-256 внутри Dictor. Установите Setup поверх старой версии или замените приложение в Applications из DMG. Нет доверенной подписи Windows и нотарификации Apple."
+          set -euo pipefail
+          test "$(gh api repos/$GITHUB_REPOSITORY/git/ref/tags/v0.2.3 --jq .object.sha)" = "4351665a60240e5cffff801c38d006d5c059f310"
+          dmg=Dictor-macOS-arm64.dmg
+          test -s "$dmg"
+          sha256sum "$dmg" > SHA256SUMS-macOS.txt
+          gh release upload v0.2.3 "$dmg" SHA256SUMS-macOS.txt --repo "$GITHUB_REPOSITORY"
+          gh release edit v0.2.3 --repo "$GITHUB_REPOSITORY" --notes 'Перемотка WAV и MP3 по волне, корзина с подтверждением, светлая и тёмная темы, новые пресеты, иконка и отдельная панель плагинов. Будущие обновления проверяются по SHA-256 внутри приложения. Windows x64 — закройте Dictor и запустите Setup поверх предыдущей версии. Сборка без доверенной подписи, возможно предупреждение SmartScreen. macOS ARM64 — откройте DMG, замените приложение в Applications. Сборка без нотарификации Apple.'
