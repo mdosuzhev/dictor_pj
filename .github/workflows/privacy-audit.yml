@@ -1,0 +1,97 @@
+name: Private inventory
+on:
+  push:
+    branches: [audit/release-privacy]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq innoextract 7zip
+      - name: Aggregate counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import re, subprocess as sp, collections, os, pathlib, tempfile, zipfile, json
+          from pathlib import Path
+          def run(*args):
+              return sp.check_output(args,stderr=sp.DEVNULL)
+          def git(*args):
+              return run('git',*args)
+          rules = {
+          'credential':rb'(?:gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{35,}|AKIA[A-Z0-9]{16}|AIza[\w-]{35}|sk-[A-Za-z0-9_-]{24,}|xox[baprs]-[\w-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY|https?://[^/\s:@]+:[^/\s@]+@)',
+          'assignment':rb'''(?i)(?:token|password|secret|api[_-]?key|authorization|passwd)\s*[:=]\s*["']?[A-Za-z0-9._+/=-]{8,}''',
+          'personalpath':rb'(?i)(?:[A-Z]:[\\/]+Users[\\/]+(?!runner|Default|Public)|/Users/(?!runner|Shared)|/home/(?!runner|linuxbrew))[\w.-]+',
+          'email':rb'[\w.+-]+@[\w.-]+\.[a-z]{2,15}\b',
+          'phone':rb'(?<!\d)(?:\+7|8)[ (.-]*\d{3}[ ).-]*\d{3}[ .-]*\d{2}[ .-]*\d{2}(?!\d)',
+          'private_ip':rb'\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b',
+          }
+          rules={k:re.compile(v) for k,v in rules.items()}
+          def scan(data,c,binary=False):
+              for k,p in rules.items():
+                  if binary and k not in ['credential','personalpath','assignment']: continue
+                  if p.search(data): c[k]+=1
+          def fname(n,c):
+              if re.search(r'(?i)\.(wav|mp3|aac|ogg|flac|m4a|mov|mp4|aif|opus|webm|caf|m4v)$',n):c['media']+=1
+              if re.search(r'(?i)(?:^|/)(?:\.env|id_rsa|\.netrc|credentials|.*\.(?:pfx|key|pem|p12|db|sqlite|docx?|xlsx?|pdf|csv|log|ini))$',n):c['sensitive_file']+=1
+          refs=git('ls-remote','--refs','origin').splitlines()
+          print('AUDIT refs',collections.Counter(r.split(b'/')[1] for r in refs))
+          for r in refs:
+              sha,ref=r.split()
+              if sp.call(['git','cat-file','-e',sha],stderr=sp.DEVNULL):
+                  git('fetch','--quiet','origin',ref)
+                  git('update-ref','refs/audited/'+sha.decode(),sha)
+          hist=collections.Counter()
+          commits=git('rev-list','--all').splitlines()
+          for sha in commits:
+              scan(git('log','-1','--format=%B',sha),hist)
+              for n in git('ls-tree','-r','--name-only',sha).decode().splitlines():fname(n,hist)
+          emails=set(git('log','--all','--format=%ae%n%ce').splitlines())
+          print('AUDIT commits',len(commits),'distinct author/committer emails',len(emails),'non-noreply',sum(b'noreply' not in e for e in emails))
+          for line in git('rev-list','--objects','--all').splitlines():
+              sha,_,name=line.partition(b' ')
+              if git('cat-file','-t',sha).strip()!=b'blob' or name.endswith(b'privacy-audit.yml'): continue
+              data=git('cat-file','blob',sha)
+              hist['blobs']+=1
+              if b'\0' in data:hist['binary']+=1
+              scan(data,hist)
+          print('AUDIT history',dict(hist))
+          repo=os.environ['GITHUB_REPOSITORY']
+          rels=json.loads(run('gh','api','--paginate','--slurp','repos/'+repo+'/releases?per_page=100'))
+          for i,r in enumerate(sum(rels,[])):
+              c=collections.Counter()
+              scan((str(r['name'])+str(r['body'])).encode(),c)
+              print('AUDIT release',i,dict(c),'assets',len(r['assets']),flush=True)
+              for j,a in enumerate(r['assets']):
+                  c=collections.Counter()
+                  with tempfile.TemporaryDirectory() as d:
+                      p=Path(d)/'asset'
+                      with p.open('wb') as out:
+                          sp.run(['gh','api','-H','Accept: application/octet-stream','repos/'+repo+'/releases/assets/'+str(a['id'])],stdout=out,stderr=sp.DEVNULL,check=True)
+                      root=Path(d)/'out'
+                      ext=Path(a['name']).suffix.lower()
+                      fname(a['name'],c)
+                      if ext=='.exe':cmd=['innoextract','-d',str(root),str(p)]
+                      elif ext in ['.zip','.dmg']:cmd=['7z','x','-y','-o'+str(root),str(p)]
+                      else:cmd=[]
+                      if cmd:
+                          if sp.call(cmd,stdout=sp.DEVNULL,stderr=sp.DEVNULL):c['extract_error']+=1
+                      else:scan(p.read_bytes(),c)
+                      for f in root.rglob('*'):
+                          if f.is_symlink() or not f.is_file():continue
+                          c['files']+=1
+                          fname(f.name,c)
+                          if f.stat().st_size>150000000:c['large_skipped']+=1;continue
+                          data=f.read_bytes()
+                          binary=b'\0' in data[:8192]
+                          scan(data,c,binary)
+                          if binary and (b'\x00U\x00s\x00e\x00r\x00s' in data or b'g\0h\0p\0_' in data):scan(data.replace(b'\0',b''),c,True)
+                      print('AUDIT asset',i,j,ext if ext in ['.zip','.dmg','.exe','.txt'] else 'other',dict(c),flush=True)
+          
+          PY
