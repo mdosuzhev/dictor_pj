@@ -1,7 +1,7 @@
 [Setup]
 AppId=com.mdosuzhev.dictor
 AppName=Dictor
-AppVersion=0.2.4
+AppVersion=0.2.5
 DefaultDirName={localappdata}\Programs\Dictor
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -14,6 +14,8 @@ WizardStyle=modern
 SetupIconFile=Dictor.ico
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+[Dirs]
+Name: "{app}\logs"
 [Files]
 Source: "dist\Dictor\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "Dictor.ico"; DestDir: "{app}"; DestName: "Dictor-Speaker.ico"; Flags: ignoreversion

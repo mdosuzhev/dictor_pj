@@ -16,6 +16,7 @@ import certifi
 import miniaudio
 
 from .trash import identity
+from .diagnostics import endpoint, failure, free_mb, log as events
 
 MODEL_ROOT = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/'
 MODELS = {
@@ -54,40 +55,75 @@ def has_cuda():
 def ensure_file(folder, url, spec, report, cancel, allow_download):
     name, size, digest = spec
     target = folder / name
+    events.info('asset.check name=%s expected_bytes=%d download_allowed=%s free_mb=%d',
+                name, size, allow_download, free_mb(folder))
     check(cancel)
     if target.exists() and not target.is_symlink() and target.stat().st_size == size:
         report('Проверяю SHA-256…', -1)
         with target.open('rb') as src:
             if hashlib.file_digest(src, 'sha256').hexdigest() == digest:
+                events.info('cache.verified name=%s', name)
                 return target
+            events.warning('cache.sha256_mismatch name=%s', name)
     if not allow_download:
+        events.warning('cache.unavailable name=%s', name)
         raise RuntimeError('Файл модели повреждён или отсутствует. Выберите повторную загрузку.')
     partial = None
+    stage = 'download.tempfile'
+    received = 0
+    started = time.monotonic()
     try:
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
             partial = Path(out.name)
             sha = hashlib.sha256()
             label = 'CUDA' if spec == CUDA else 'Whisper'
             report('Подключение · ' + label, -1)
+            stage = 'download.tls_context'
             context = ssl.create_default_context(cafile=certifi.where())
+            stage = 'download.connect'
+            events.info('download.start host=%s timeout_s=25', endpoint(url))
             with urllib.request.urlopen(url + name, timeout=25, context=context) as response:
+                length = getattr(response, 'headers', {}).get('Content-Length', '')
+                events.info('download.response host=%s http=%s content_length=%s',
+                            endpoint(getattr(response, 'url', url)), getattr(response, 'status', None),
+                            length if length.isdecimal() else 'unknown')
+                stage = 'download.read'
                 last = -1
                 while block := response.read(256 * 1024):
                     check(cancel)
+                    received += len(block)
                     if out.tell() + len(block) > size:
+                        stage = 'download.oversize'
                         raise ValueError()
                     sha.update(block)
+                    stage = 'download.write'
                     out.write(block)
+                    stage = 'download.read'
                     percent = out.tell() * 100 // size
                     if percent != last:
                         report(f'{label} · {out.tell()/1e6:.1f} из {size/1e6:.1f} МБ', percent)
+                        if percent // 10 != last // 10:
+                            events.info('download.progress percent=%d bytes=%d', percent, received)
                         last = percent
+            stage = 'download.size' if out.tell() != size else 'download.sha256'
             if out.tell() != size or sha.hexdigest() != digest:
+                events.error('download.integrity expected_bytes=%d actual_bytes=%d sha256_match=%s',
+                             size, out.tell(), sha.hexdigest() == digest)
                 raise ValueError()
         check(cancel)
+        stage = 'download.replace'
         partial.replace(target)
+        events.info('download.verified bytes=%d elapsed_s=%.2f', received, time.monotonic()-started)
         return target
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
+        if isinstance(exc, Cancelled):
+            events.info('download.cancelled bytes=%d', received)
+            raise
+        events.error('download.failed stage=%s bytes=%d elapsed_s=%.2f free_mb=%d',
+                     stage, received, time.monotonic()-started, free_mb(folder))
+        failure(stage, exc)
+        if not isinstance(exc, (OSError, ValueError)):
+            raise
         raise RuntimeError('Не удалось загрузить и проверить файл. Проверьте сеть и место на диске.') from exc
     finally:
         if partial:
@@ -129,6 +165,7 @@ def recognize(exe, work, model, lang, gpu, report, cancel):
     if not gpu:
         args.append('-ng')
     check(cancel)
+    events.info('inference.start backend=%s', output)
     log_path = work / (output + '.log')
     with log_path.open('wb') as log, log_path.open('rb') as reader:
         with subprocess.Popen(args, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -146,12 +183,14 @@ def recognize(exe, work, model, lang, gpu, report, cancel):
                     proc.kill()
                     proc.wait()
             check(cancel)
+            events.info('inference.exit backend=%s code=%d', output, proc.returncode)
             if proc.returncode:
                 raise RuntimeError('Whisper не смог обработать запись. Попробуйте модель Base.')
     return (work / (output + '.txt')).read_text(encoding='utf-8').strip()
 
 
 def transcribe(source, original, cache, spec, lang, gpu, downloads, report, cancel):
+    events.info('transcription.start model=%s language=%s gpu=%s', spec[0], lang, gpu)
     cache.mkdir(parents=True, exist_ok=True)
     model = ensure_file(cache, MODEL_ROOT, spec, report, cancel, spec in downloads)
     with tempfile.TemporaryDirectory(dir=cache) as temp:
@@ -159,14 +198,17 @@ def transcribe(source, original, cache, spec, lang, gpu, downloads, report, canc
         if original != identity(source, source.parent):
             raise RuntimeError('Запись изменилась. Выберите файл заново.')
         report('Подготавливаю звук…', -1)
+        events.info('audio.prepare')
         prepare_audio(source, work / 'input.wav', cancel)
+        events.info('audio.ready')
         if gpu:
             try:
                 archive = ensure_file(cache, ENGINE_ROOT, CUDA, report, cancel, CUDA in downloads)
                 report('Подготавливаю CUDA…', -1)
                 exe = gpu_cli(archive, work, cancel)
                 return recognize(exe, work, model, lang, True, report, cancel)
-            except (OSError, RuntimeError, zipfile.BadZipFile):
+            except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
+                failure('gpu.fallback', exc)
                 report('Не удалось использовать NVIDIA. Перехожу на CPU.', -1)
         return recognize(CPU, work, model, lang, False, report, cancel)
 

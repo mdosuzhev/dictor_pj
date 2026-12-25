@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QHBoxLayout, QL
 
 from .transcribe import CUDA, MODELS, Cancelled, has_cuda, save_text, transcribe
 from .trash import identity
+from .diagnostics import log, failure
 
 
 class Job(QThread):
@@ -19,11 +20,15 @@ class Job(QThread):
     def run(self):
         try:
             self.result = transcribe(*self.args, self.progress.emit, self.isInterruptionRequested)
+            log.info('transcription.finished has_text=%s', bool(self.result))
         except Cancelled:
+            log.info('transcription.cancelled')
             self.error = 'Расшифровка отменена.'
         except RuntimeError as exc:
+            failure('transcription.failed', exc)
             self.error = str(exc)
-        except Exception:
+        except Exception as exc:
+            failure('transcription.failed', exc)
             self.error = 'Не удалось распознать речь. Проверьте файл, установку и свободное место.'
 
 
@@ -167,7 +172,8 @@ class Transcript(QDialog):
                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                     return
                 save_text(path, self.editor.toPlainText(), overwrite=True)
-        except OSError:
+        except OSError as exc:
+            failure('transcript.save', exc)
             self.status.setText('Не удалось сохранить файл. Скопируйте текст и проверьте папку.')
             return
         self.editor.document().setModified(False)
