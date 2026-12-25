@@ -1,7 +1,7 @@
 [Setup]
 AppId=com.mdosuzhev.dictor
 AppName=Dictor
-AppVersion=0.2.0
+AppVersion=0.2.1
 DefaultDirName={localappdata}\Programs\Dictor
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible

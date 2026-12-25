@@ -39,7 +39,7 @@ def check_window(window, folder, alternate):
         window.listen.click()
     assert window.preview and window.monitor.device, window.status.text()
     yield from wait_for(lambda: window.preview.frames > 1000)
-    assert not items()
+    assert not items() and 'без записи' in window.state.text()
     window.volume.setValue(30)
     assert window.monitor.volume == .3
     recorded = []
@@ -50,6 +50,12 @@ def check_window(window, folder, alternate):
         else:
             QTest.keyClick(window, Qt.Key.Key_F9)
         assert window.recording is not None, window.status.text()
+        if index == 1:
+            with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+                window.listen.click()
+            assert window.monitor.device
+            window.listen.click()
+            assert not window.monitor.device and window.recording
         yield from wait_for(lambda: window.recording is None or window.recording.frames >= RATE)
         assert window.recording is not None, window.status.text()
         if index == 0:
