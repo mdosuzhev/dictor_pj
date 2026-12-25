@@ -2,14 +2,76 @@ from os.path import isdir
 from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QPainter, QPalette
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton,
-    QSizePolicy, QStackedWidget, QVBoxLayout,
+    QSlider, QSizePolicy, QStackedWidget, QVBoxLayout,
 )
 
-from .files import recording_files
+from .files import RATE, recording_files
 
 PATH_ROLE = Qt.ItemDataRole.UserRole
+
+
+def timestamp(frames):
+    minutes, seconds = divmod(frames // RATE, 60)
+    return f'{minutes:02d}:{seconds:02d}'
+
+
+class Timeline(QSlider):
+    requested = Signal(int)
+
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setAccessibleName('Позиция воспроизведения')
+        self.setRange(0, 1000000)
+        self.setFixedHeight(42)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.peaks = ()
+        self.duration = 0
+        self.valueChanged.connect(self._change)
+
+    def _change(self):
+        if not self.isSliderDown() and self.duration:
+            self.requested.emit(self.frame())
+
+    def frame(self):
+        return self.value() * self.duration // self.maximum()
+
+    def _locate(self, event):
+        ratio = (event.position().x() - 4) / max(1, self.width() - 8)
+        self.setValue(round(self.maximum() * ratio))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setSliderDown(True)
+            self._locate(event)
+
+    def mouseMoveEvent(self, event):
+        if self.isSliderDown():
+            self._locate(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.isSliderDown() and event.button() == Qt.MouseButton.LeftButton:
+            self._locate(event)
+            self.setSliderDown(False)
+            self._change()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        color = self.palette().color(QPalette.ColorRole.WindowText)
+        w, y = self.width() - 8, self.height() // 2
+        x = round(w * self.value() / self.maximum())
+        for px in range(0, w, 3):
+            amplitude = self.peaks[px * len(self.peaks) // w] if self.peaks else 0.
+            height = max(1, round(amplitude * (y-4)))
+            color.setAlpha(210 if px < x else 85)
+            p.fillRect(px+4, y-height, 2, 2*height, color)
+        color.setAlpha(255)
+        p.fillRect(x+3, 2, 2, self.height()-4, color)
+        if self.hasFocus():
+            p.setPen(color)
+            p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 5, 5)
 
 
 class RecordingsPanel(QFrame):
@@ -50,6 +112,11 @@ class RecordingsPanel(QFrame):
         self.state.setMinimumHeight(self.state.fontMetrics().height() * 2 + 4)
         layout.addWidget(self.state)
 
+        self.timeline = Timeline()
+        self.time = QLabel('00:00   /   00:00', alignment=Qt.AlignmentFlag.AlignCenter)
+        self.timeline.valueChanged.connect(self._show_time)
+        layout.addWidget(self.timeline)
+        layout.addWidget(self.time)
         actions = QHBoxLayout()
         actions.setSpacing(7)
         self.play_button = QPushButton('Воспроизвести')
@@ -58,6 +125,24 @@ class RecordingsPanel(QFrame):
         actions.addWidget(self.play_button, 1)
         actions.addWidget(self.stop_button)
         layout.addLayout(actions)
+        self.delete_button = QPushButton('В корзину')
+        self.delete_button.setToolTip('Переместить выбранную запись в корзину')
+        layout.addWidget(self.delete_button)
+
+    def _show_time(self):
+        bar = self.timeline
+        self.time.setText(f'{timestamp(bar.frame())}   /   {timestamp(bar.duration)}')
+
+    def progress(self, player):
+        bar = self.timeline
+        bar.duration = player.duration
+        bar.peaks = player.wave.peaks if player.wave else ()
+        if not bar.isSliderDown():
+            with QSignalBlocker(bar):
+                bar.setValue(round(player.position * bar.maximum() / max(1, player.duration)))
+            self._show_time()
+        bar.setSingleStep(max(1, RATE * bar.maximum() // max(RATE, bar.duration)))
+        bar.update()
 
     @property
     def selected(self) -> Path | None:
@@ -113,6 +198,10 @@ class RecordingsPanel(QFrame):
         self.play_button.setEnabled(not busy and selected is not None)
         self.stop_button.setEnabled(path is not None)
         self.list.setEnabled(not busy)
+        self.delete_button.setEnabled(not busy and selected is not None)
+        self.timeline.setEnabled(path is not None)
+        if path is None:
+            self.timeline.setSliderDown(False)
         self._playback_state = 'Остановлено' if selected is not None else ''
         self._playing_name = path.name if path is not None else ''
         if path is not None:
@@ -133,3 +222,4 @@ class RecordingsPanel(QFrame):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._render_state()
+

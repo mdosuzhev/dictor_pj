@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -8,7 +9,7 @@ from unittest.mock import patch
 import wave
 
 import miniaudio
-from PySide6.QtCore import QSettings, QTimer, Qt
+from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFileDialog
 
@@ -42,7 +43,11 @@ def check_window(window, folder, alternate):
     window.listen.click()
     assert not window.listen.isChecked() and not window.preview and not window.monitor.device
     assert not window.plugins.isVisible()
+    assert not window.windowIcon().isNull()
+    window.theme.click()
+    size = window.size()
     window.plugin_button.click()
+    assert window.size() == size
     assert window.plugins.isVisible()
     window.plugins.preset.setCurrentIndex(2)
     window.listen.click()
@@ -68,7 +73,7 @@ def check_window(window, folder, alternate):
         else:
             QTest.keyClick(window, Qt.Key.Key_F9)
         assert window.recording is not None, window.status.text()
-        assert not window.plugins.isEnabled()
+        assert not window.plugins.isEnabled() and not panel.delete_button.isEnabled()
         if index == 1:
             window.listen.click()
             assert window.monitor.device
@@ -104,6 +109,11 @@ def check_window(window, folder, alternate):
     yield
     panel.play_button.click()
     assert window.player.paused and panel.state.text().startswith('Пауза')
+    bar = panel.timeline
+    assert bar.isEnabled() and bar.duration >= RATE
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar.rect().center())
+    assert .46 < window.player.position / bar.duration < .54 and window.player.paused
+    assert '/' in panel.time.text()
     resume_at = monotonic() + 1.25
     yield from wait_for(lambda: monotonic() >= resume_at)
     assert window.player.path == wav_path and window.player.paused
@@ -114,6 +124,11 @@ def check_window(window, folder, alternate):
     panel.list.setCurrentRow(0)
     panel.play_button.click()
     assert window.player.path == mp3_path
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=bar.rect().center())
+    dest = QPoint(bar.width() // 4, 12)
+    QTest.mouseMove(bar, dest)
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=dest)
+    assert .19 < window.player.position / bar.duration < .42 and not window.player.paused
     panel.stop_button.click()
     assert window.player.path is None and not panel.stop_button.isEnabled()
     panel.play_button.click()
@@ -134,6 +149,25 @@ def check_window(window, folder, alternate):
     assert panel.selected == alternate_path
     assert window.player.path == alternate_path
     panel.stop_button.click()
+    disposable = alternate / 'Временный дубль.wav'
+    shutil.copyfile(wav_path, disposable)
+    panel.refresh(select=disposable)
+    with patch.object(window, '_confirm_delete', return_value=False):
+        panel.delete_button.click()
+        assert disposable.exists()
+    with patch.object(window, '_confirm_delete', return_value=True):
+        with patch('dictor.window.recycle', side_effect=OSError()):
+            panel.delete_button.click()
+            assert disposable.exists()
+        panel.play_button.click()
+        assert window.player.path == disposable
+        if os.environ.get('DICTOR_TEST_TRASH') == '1':
+            panel.delete_button.click()
+        else:
+            with patch('dictor.window.recycle', side_effect=lambda path: path.rename(folder/'trashed.wav')):
+                panel.delete_button.click()
+        assert not window.player.path and not disposable.exists()
+        assert set(items()) == {alternate_path, external_path}
 
 
 def run(app):
@@ -161,6 +195,7 @@ def run(app):
                 if next(scenario, done) is not done:
                     return
                 restored = DictorWindow(audio, settings, ask_permission=False)
+                assert restored.dark == window.dark
                 assert restored.folder == alternate
                 assert restored.recordings.list.count() == 2
                 assert restored.format_box.currentData() == 'mp3'
@@ -184,3 +219,4 @@ def run(app):
         timer.timeout.connect(advance)
         timer.start()
         return app.exec()
+

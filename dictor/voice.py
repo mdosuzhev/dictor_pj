@@ -163,6 +163,10 @@ PRESETS = {
     'Речь': {'hp': (80,), 'comp': (-12, 3), 'limit': (-1,)},
     'Шумная комната': {'noise': (75,), 'hp': (110,), 'gate': (-35,),
                        'comp': (-13, 3), 'limit': (-1,)},
+    'Студия · чистая речь': {'hp': (75,), 'eq': (-1, 1, 2), 'comp': (-15, 2), 'limit': (-2,)},
+    'Разговор · несколько голосов': {'noise': (25,), 'hp': (65,), 'comp': (-18, 2), 'limit': (-2,)},
+    'Подкаст · диктор': {'hp': (70,), 'eq': (2, 1, 1), 'comp': (-16, 3), 'limit': (-1,)},
+    'Мягкая обработка': {'hp': (55,), 'comp': (-9, 2), 'limit': (-1,)},
     'Только лимитер': {'limit': (-1,)},
 }
 
@@ -190,3 +194,4 @@ class Voice:
         if self.chain and hasattr(self.chain[0], 'finish'):
             return self._render(self.chain[0].finish(), self.chain[1:])
         return array('h')
+

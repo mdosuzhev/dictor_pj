@@ -1,7 +1,7 @@
 from functools import partial
 
 from PySide6.QtCore import Signal, Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel,
                                QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
 from .voice import EFFECTS, PRESETS
@@ -10,20 +10,21 @@ from .voice import EFFECTS, PRESETS
 class Plugins(QFrame):
     changed = Signal()
 
-    def __init__(self):
-        super().__init__()
+    closed = Signal()
+
+    def closeEvent(self, event):
+        self.closed.emit()
+        super().closeEvent(event)
+
+    def __init__(self, parent, combo):
+        super().__init__(parent, Qt.WindowType.Tool)
+        self.setWindowTitle('Плагины')
         self.setObjectName('plugins')
-        self.setStyleSheet("""
-            QFrame#plugins, QScrollArea, QWidget#rack {background: #161b28; border: none;}
-            QCheckBox { color: #edf0f7; font-weight: bold; padding: 6px 0; }
-            QCheckBox::indicator { width: 15px; height: 15px; background: #34415c;
-                                  border: 1px solid #8995b1; border-radius: 5px; }
-            QCheckBox::indicator:checked { background: #69d9ac; }
-        """)
-        self.setMinimumWidth(300)
+        self.setFixedWidth(340)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel('Плагины', objectName='recordings-title'))
-        self.preset = QComboBox()
+        self.preset = combo()
+        self.preset.setToolTip('«Разговор» выравнивает общую громкость без разделения голосов.')
         self.preset.addItems(list(PRESETS))
         self.preset.setPlaceholderText('Свои настройки')
         self.preset.setAccessibleName('Набор плагинов')
@@ -106,3 +107,4 @@ class Plugins(QFrame):
                 slider.setValue(value)
         self.loading = False
         self.changed.emit()
+

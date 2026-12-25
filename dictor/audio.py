@@ -13,6 +13,7 @@ import threading
 from time import monotonic
 
 import miniaudio
+import numpy as np
 
 from .files import CHANNELS, RATE, SAMPLE_WIDTH, TakeWriter
 
@@ -216,9 +217,42 @@ class Recording:
         self.level = max(max(samples), -min(samples)) / 32768
 
 
+class Waveform(threading.Thread):
+    """Bounded memory overview. Never decode the whole take into RAM."""
+    def __init__(self, path, frames):
+        super().__init__(daemon=True)
+        self.path = path
+        self.frames = frames
+        self.cancel = threading.Event()
+        self.peaks = ()
+
+    def run(self):
+        try:
+            decoder = miniaudio.stream_file(str(self.path), nchannels=1, sample_rate=RATE,
+                                            frames_to_read=16384)
+            try:
+                bins = np.zeros(512, dtype=np.int32)
+                offset = 0
+                for chunk in decoder:
+                    if self.cancel.is_set():
+                        return
+                    samples = np.frombuffer(chunk, dtype=np.int16).astype(np.int32)
+                    indices = (np.arange(len(samples), dtype=np.int64) + offset) * len(bins) // self.frames
+                    np.maximum.at(bins, indices.clip(max=len(bins)-1), np.abs(samples))
+                    offset += len(samples)
+                self.peaks = tuple(np.sqrt(bins / max(1, bins.max())))
+            finally:
+                decoder.close()
+        except (OSError, miniaudio.MiniaudioError):
+            pass  # Seeking still works without an overview.
+
+
 class Player:
     def __init__(self, audio: AudioSystem):
         self.audio = audio
+        self.position = self.duration = 0
+        self.wave = None
+        self.lock = threading.Lock()
         self.path = None
         self.device = None
         self.decoder = None
@@ -229,17 +263,33 @@ class Player:
     def play(self, path: Path) -> None:
         self.stop()
         self.error = None
-        self.decoder = miniaudio.stream_file(str(path), nchannels=CHANNELS, sample_rate=RATE)
         try:
+            info = miniaudio.get_file_info(str(path))
+            self.duration = max(1, round(info.duration * RATE))
+            self.decoder = miniaudio.stream_file(str(path), nchannels=CHANNELS, sample_rate=RATE)
             self.path = path
             self.device = self.audio.playback()
             self.device.stop_callback = self._device_stopped
             stream = self._samples()
             next(stream)
             self.device.start(stream)
+            self.wave = Waveform(path, self.duration)
+            self.wave.start()
         except Exception:
             self.stop()
             raise
+
+    def seek(self, frame):
+        if self.path is None or self.error:
+            return
+        frame = min(max(0, frame), self.duration - 1)
+        decoder = miniaudio.stream_file(str(self.path), nchannels=CHANNELS, sample_rate=RATE,
+                                        seek_frame=frame)
+        with self.lock:
+            old, self.decoder = self.decoder, decoder
+            self.position = frame
+            self.finish_at = None
+        old.close()
 
     def _device_stopped(self) -> None:
         self.error = miniaudio.MiniaudioError('Output device stopped')
@@ -252,25 +302,25 @@ class Player:
     def _samples(self):
         count = yield
         while True:
-            if self.paused:
-                # Let queued output drain while preserving the decoder's position.
-                count = yield bytes(count * CHANNELS * SAMPLE_WIDTH)
-                continue
-            try:
-                samples = self.decoder.send(count)
-            except StopIteration:
-                if self.finish_at is None:
-                    self.finish_at = monotonic() + 0.15
-                break
-            except miniaudio.MiniaudioError as error:
-                self.error = error
-                self.finish_at = monotonic()
-                break
+            with self.lock:
+                samples = bytes(count * CHANNELS * SAMPLE_WIDTH)
+                if not self.paused and self.finish_at is None:
+                    try:
+                        samples = self.decoder.send(count)
+                        self.position = min(self.duration, self.position + len(samples) // CHANNELS)
+                    except StopIteration:
+                        self.finish_at = monotonic() + 0.15
+                    except miniaudio.MiniaudioError as error:
+                        self.error = error
+                        self.finish_at = monotonic()
             count = yield samples
-        while True:
-            count = yield bytes(count * CHANNELS * SAMPLE_WIDTH)
 
     def stop(self) -> None:
+        if self.wave:
+            self.wave.cancel.set()
+            if self.wave.ident is not None:
+                self.wave.join(timeout=.3)
+            self.wave = None
         if self.device is not None:
             self.device.stop_callback = None
             self.device.close()
@@ -279,5 +329,7 @@ class Player:
             self.decoder.close()
             self.decoder = None
         self.path = None
+        self.position = self.duration = 0
         self.paused = False
         self.finish_at = None
+

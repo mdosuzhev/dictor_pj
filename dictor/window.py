@@ -6,11 +6,14 @@ import miniaudio
 from PySide6.QtCore import QPointF, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QSlider, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QMessageBox, QSlider, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
+from .updates import Updates, VERSION
 from .voice import Voice
 from .plugins import Plugins
+from .trash import identity, recycle
+from .themes import stylesheet, caption
 from .audio import Monitor, AudioSystem, CaptureUnavailable, Player, Recording
 from .files import BITRATE, FORMATS, RATE
 from .recordings import RecordingsPanel
@@ -20,45 +23,6 @@ if sys.platform == 'darwin':
         AVAuthorizationStatusAuthorized, AVAuthorizationStatusNotDetermined,
         AVCaptureDevice, AVMediaTypeAudio,
     )
-
-STYLE = '''
-QWidget#window { background: #10131c; color: #ecedf3; font-size: 13px; }
-QLabel { color: #ecedf3; }
-QLabel[muted="true"] { color: #a4aec1; }
-QLabel#title { font-size: 26px; font-weight: 700; }
-QLabel#state { color: #a4aec1; font-weight: 600; }
-QLabel#state[active="true"] { color: #ff9796; }
-QLabel#clock { font-size: 40px; font-weight: 600; }
-QLabel#status { color: #bbc5d8; }
-QLabel#status[error="true"] { color: #ffab9d; }
-QFrame#console { background: #1a2030; border: 1px solid #293247; border-radius: 15px; }
-QFrame#recordings { background: #161b28; border: 1px solid #293247; border-radius: 15px; }
-QLabel#recordings-title { font-size: 18px; font-weight: 700; }
-QLabel#recordings-empty, QLabel#playback-state { color: #a4aec1; }
-QListWidget#recording-list { background: transparent; color: #edf0f7; border: none; outline: none; }
-QListWidget#recording-list:item { padding: 7px 6px; border-radius: 6px; }
-QListWidget#recording-list:item:hover { background: #222c41; }
-QListWidget#recording-list:item:selected { background: #2d3954; color: #f2f5ff; }
-QListWidget#recording-list:item:selected:focus { border: 1px solid #91a6e2; }
-QLabel#folder { background: #191e2a; border: 1px solid #31394d; border-radius: 8px;
-                padding: 7px 10px; }
-QPushButton, QComboBox { background: #1b2232; color: #edf0f7; border: 1px solid #343e55;
-                         border-radius: 8px; padding: 7px 10px; min-height: 21px; }
-QPushButton:hover, QComboBox:hover { background: #293449; }
-QPushButton:focus, QComboBox:focus { border: 1px solid #aebeff; }
-QPushButton:disabled, QComboBox:disabled { color: #8d97ac; background: #171d29; }
-QComboBox { padding-right: 23px; }
-QComboBox::drop-down { border: 0; width: 23px; }
-QComboBox::down-arrow { image: none; }
-QComboBox QAbstractItemView { background: #20283a; color: #f0f3f9; selection-color: #111827;
-                             selection-background-color: #c1ccf6; padding: 4px; }
-QPushButton#record { background: #ff9693; color: #231526; font-size: 16px;
-                       font-weight: 700; min-height: 39px; }
-QPushButton#record:hover { background: #ffb0ac; }
-QPushButton#record[active="true"] { background: #452b3c; color: #ffb1ad; border-color: #bc656b; }
-QPushButton#record[active="true"]:hover { background: #573048; }
-QPushButton#record:disabled { color: #c2a6b0; background: #392e3c; }
-'''
 
 
 def styled(widget, key, value):
@@ -74,7 +38,7 @@ class ChevronBox(QComboBox):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor('#aeb9ce'))
+        pen = QPen(self.palette().text().color())
         pen.setWidthF(1.4)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
@@ -103,8 +67,8 @@ class Meter(QWidget):
         width = (self.width() - gap * (count - 1)) / count
         active = round(self.level * count)
         for index in range(count):
-            color = '#ff967f' if index >= 27 else '#f7cd8a' if index >= 23 else '#94dfc7'
-            painter.setBrush(QColor(color if index < active else '#35415b'))
+            color = '#ff967f' if index >= 27 else '#f7cd8a' if index >= 23 else '#64907a'
+            painter.setBrush(QColor(color if index < active else ('#534c43' if self.window().dark else '#e5dac9')))
             painter.drawRoundedRect(QRectF(index * (width + gap), 0, width, self.height()), 2, 2)
 
 
@@ -134,8 +98,9 @@ class DictorWindow(QWidget):
         self.setWindowTitle('Диктофон')
         self.setMinimumWidth(680)
         self.resize(770, 490)
-        self.setStyleSheet(STYLE)
+        self.dark = self.settings.value('dark', False, bool)
         self._layout()
+        self._apply_theme()
         self.recordings.set_folder(self.folder)
         self._update_folder()
         self._refresh_microphones()
@@ -151,6 +116,8 @@ class DictorWindow(QWidget):
         columns.setSpacing(18)
 
         self.recordings = RecordingsPanel()
+        self.recordings.timeline.requested.connect(self._seek)
+        self.recordings.delete_button.clicked.connect(self._delete_take)
         self.recordings.play_button.clicked.connect(self._toggle_playback)
         self.recordings.stop_button.clicked.connect(self._stop_playback)
         self.recordings.play_requested.connect(self._play_recording)
@@ -167,6 +134,9 @@ class DictorWindow(QWidget):
         heading.addWidget(title)
         heading.addStretch()
         heading.addWidget(shortcut)
+        self.theme = QPushButton()
+        self.theme.clicked.connect(self._toggle_theme)
+        heading.addWidget(self.theme)
         layout.addLayout(heading)
 
         console = QFrame(objectName='console')
@@ -224,9 +194,9 @@ class DictorWindow(QWidget):
         settings_row.addLayout(format_column)
         layout.addLayout(settings_row)
         voice = QHBoxLayout()
-        self.plugins = Plugins()
+        self.plugins = Plugins(self, ChevronBox)
         self.plugins.hide()
-        columns.addWidget(self.plugins, 2)
+        self.plugins.closed.connect(lambda: self.plugin_button.setChecked(False))
         self.plugins.changed.connect(self._effects_changed)
         self.listen = QPushButton('🎧  Слышать себя')
         self.listen.setCheckable(True)
@@ -234,7 +204,7 @@ class DictorWindow(QWidget):
         voice.addWidget(self.listen)
         layout.addLayout(voice)
         hint = QLabel('Чтобы избежать свиста, используйте наушники.')
-        hint.setStyleSheet('color: #a4aec1; font-size: 12px;')
+        hint.setProperty('muted', True)
         layout.addWidget(hint)
         output = QHBoxLayout()
         self.output = ChevronBox()
@@ -268,8 +238,8 @@ class DictorWindow(QWidget):
         actions = QHBoxLayout()
         self.open_button = QPushButton('Открыть папку')
         self.open_button.clicked.connect(self._open_folder)
-        updates = QPushButton('Проверить обновления')
-        updates.setToolTip('Dictor 0.2.2 • Открыть последний релиз в браузере')
+        updates = self.updates_button = QPushButton('Проверить обновления')
+        updates.setToolTip('Dictor ' + VERSION)
         updates.clicked.connect(self._updates)
         actions.addWidget(updates)
         actions.addStretch()
@@ -313,14 +283,29 @@ class DictorWindow(QWidget):
         self.settings.setValue('microphone/name', self.preferred_name)
         self.settings.sync()
 
+    def _toggle_theme(self):
+        self.dark = not self.dark
+        self.settings.setValue('dark', self.dark)
+        self._apply_theme()
+
+    def _apply_theme(self):
+        self.theme.setText('Светлая' if self.dark else 'Тёмная')
+        self.theme.setToolTip('Сменить тему')
+        self.setStyleSheet(stylesheet(self.dark))
+        caption(self, self.dark)
+        if self.plugins.isVisible():
+            caption(self.plugins, self.dark)
+
     def _show_plugins(self, show):
         if show:
-            self.compact_width = self.width()
-            self.resize(self.width() + 330, self.height())
+            area = self.screen().availableGeometry()
+            frame = self.frameGeometry()
+            x = min(frame.right()+8, area.right()-self.plugins.width()-8)
+            height = min(self.height(), area.height()-64)
+            self.plugins.resize(self.plugins.width(), height)
+            self.plugins.move(max(area.left(), x), max(area.top(), min(frame.top(), area.bottom()-height-48)))
+            caption(self.plugins, self.dark)
         self.plugins.setVisible(show)
-        if not show:
-            self.layout().activate()
-            self.resize(self.compact_width, self.height())
         self._effects_changed()
 
     def _effects_changed(self):
@@ -333,8 +318,12 @@ class DictorWindow(QWidget):
             self.preview.voice = Voice(config)
 
     def _updates(self):
-        if not QDesktopServices.openUrl(QUrl('https://github.com/mdosuzhev/dictor_pj/releases/latest')):
-            self._status('Не удалось открыть GitHub в браузере.', error=True)
+        if self.recording or self.permission_pending:
+            return
+        dialog = Updates(self)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            self.close()
+        dialog.deleteLater()
 
     def _volume(self, value):
         self.monitor.volume = value / 100
@@ -497,6 +486,46 @@ class DictorWindow(QWidget):
         self.recording.start()
         self._update_controls()
 
+    def _seek(self, frame):
+        try:
+            self.player.seek(frame)
+        except (OSError, miniaudio.MiniaudioError):
+            self._status('Не удалось перейти к этому месту записи.', error=True)
+        self.recordings.progress(self.player)
+
+    def _confirm_delete(self, path):
+        box = QMessageBox(self)
+        box.setWindowTitle('Записи')
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText('Переместить запись в корзину?')
+        box.setInformativeText(str(path))
+        trash = box.addButton('В корзину', QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton('Отмена', QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() == trash
+
+    def _delete_take(self):
+        path = self.recordings.selected
+        if not path or self.recording or self.permission_pending:
+            return
+        try:
+            before = identity(path, self.folder)
+            if not self._confirm_delete(path):
+                return
+            if self.recording or self.permission_pending or path != self.recordings.selected:
+                return
+            if self.player.path == path:
+                self._stop_playback()
+            if before != identity(path, self.folder):
+                raise OSError('Changed during confirmation')
+            recycle(path)
+            self._status('Запись перемещена в корзину.')
+        except Exception:
+            self._status('Не удалось переместить запись в корзину. Проверьте файл и доступ к корзине.', error=True)
+        self.recordings.refresh()
+
     def _toggle_playback(self):
         path = self.recordings.selected
         if path is not None and path == self.player.path:
@@ -549,7 +578,10 @@ class DictorWindow(QWidget):
                     self.close()
         elif not self.preview and self.meter.level:
             self.meter.set_level(0)
-        if self.player.finish_at is not None and monotonic() >= self.player.finish_at:
+        if self.player.path:
+            self.recordings.progress(self.player)
+        if (self.player.finish_at is not None and monotonic() >= self.player.finish_at
+                and not self.recordings.timeline.isSliderDown()):
             if self.player.error:
                 self._status('Воспроизведение прервано. Проверьте устройство вывода.', error=True)
             self._stop_playback()
@@ -598,12 +630,14 @@ class DictorWindow(QWidget):
         active = self.monitor.device is not None
         self.output.setEnabled(not active and not self.permission_pending)
         self.listen.setEnabled(not self.permission_pending and self.output.currentIndex() >= 0)
+        self.updates_button.setEnabled(not busy)
         self.plugins.setEnabled(not busy)
         self.mic_box.setEnabled(not busy and not active)
         self.refresh_button.setEnabled(not busy and not active)
         self._update_playback_controls()
 
     def _update_playback_controls(self):
+        self.recordings.progress(self.player)
         self.recordings.sync_playback(
             self.player.path, self.player.paused,
             self.recording is not None or self.permission_pending,
@@ -619,3 +653,4 @@ class DictorWindow(QWidget):
             return
         self.player.stop()
         super().closeEvent(event)
+
