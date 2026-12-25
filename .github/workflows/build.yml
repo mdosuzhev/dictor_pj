@@ -43,12 +43,12 @@ jobs:
       - name: Сборка
         run: python -m PyInstaller --noconfirm Dictor.spec
       - name: Установка предыдущего выпуска для проверки обновления
-        if: runner.os == 'Windows' && contains(github.event.head_commit.message, '[release v0.2.1]')
+        if: runner.os == 'Windows' && contains(github.event.head_commit.message, '[release v0.2.2]')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.2.0 --repo "$env:GITHUB_REPOSITORY" -p '*.exe' -p SHA256SUMS.txt -D previous
+          gh release download v0.2.1 --repo "$env:GITHUB_REPOSITORY" -p '*.exe' -p SHA256SUMS.txt -D previous
           if ($LASTEXITCODE) { throw 'Download failed' }
           $exe = 'previous/Dictor-Windows-x64-Setup.exe'
           $hash = (Get-FileHash $exe).Hash
@@ -70,7 +70,7 @@ jobs:
           if (Test-Path previous) {
             if ((Get-ItemPropertyValue 'HKCU:\Software\Dictor\Dictor' -Name format) -ne 'mp3') { throw 'Lost settings' }
             $version = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.mdosuzhev.dictor_is1' -Name DisplayVersion
-            if ($version -ne '0.2.1') { throw 'Unexpected installed version' }
+            if ($version -ne '0.2.2') { throw 'Unexpected installed version' }
           }
           $test = Start-Process "$env:LOCALAPPDATA\Programs\Dictor\Dictor.exe" -ArgumentList '--smoke-test' -Wait -PassThru
           if ($test.ExitCode) { throw 'Installed app failed' }
@@ -102,7 +102,7 @@ jobs:
 
   release:
     needs: build
-    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.2.1]')
+    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.2.2]')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -116,4 +116,4 @@ jobs:
           test -s Dictor-Windows-x64-Setup.exe
           test -s Dictor-macOS-arm64.dmg
           sha256sum *.exe *.dmg > SHA256SUMS.txt
-          gh release create v0.2.1 *.exe *.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.1" --notes "Исправлены выбор выхода и индикатор при прослушивании. Наушники и обработка речи. Закройте Dictor и запустите Setup на Windows или перенесите приложение из DMG в Applications с заменой на Mac. Нет доверенной подписи Windows и нотарификации Apple. Возможны предупреждения SmartScreen и Gatekeeper."
+          gh release create v0.2.2 *.exe *.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.2" --notes "«Слышать себя» включается одним нажатием без подтверждения. Наушники и обработка речи. Закройте Dictor и запустите Setup на Windows или перенесите приложение из DMG в Applications с заменой на Mac. Нет доверенной подписи Windows и нотарификации Apple. Возможны предупреждения SmartScreen и Gatekeeper."

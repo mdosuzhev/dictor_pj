@@ -6,7 +6,7 @@ import miniaudio
 from PySide6.QtCore import QPointF, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QSlider, QMessageBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QSlider, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 from .voice import PRESETS
@@ -233,6 +233,9 @@ class DictorWindow(QWidget):
         self.listen.clicked.connect(self._listen)
         voice.addWidget(self.listen)
         layout.addLayout(voice)
+        hint = QLabel('Чтобы избежать свиста, используйте наушники.')
+        hint.setStyleSheet('color: #a4aec1; font-size: 12px;')
+        layout.addWidget(hint)
         output = QHBoxLayout()
         self.output = ChevronBox()
         self.output.setAccessibleName('Выход наушников')
@@ -266,7 +269,7 @@ class DictorWindow(QWidget):
         self.open_button = QPushButton('Открыть папку')
         self.open_button.clicked.connect(self._open_folder)
         updates = QPushButton('Проверить обновления')
-        updates.setToolTip('Dictor 0.2.1 • Открыть последний релиз в браузере')
+        updates.setToolTip('Dictor 0.2.2 • Открыть последний релиз в браузере')
         updates.clicked.connect(self._updates)
         actions.addWidget(updates)
         actions.addStretch()
@@ -316,13 +319,6 @@ class DictorWindow(QWidget):
     def _listen(self, checked):
         if not checked:
             self._mute()
-            return
-        if QMessageBox.question(self, 'Наушники',
-                'Выход: ' + self.output.currentText() +
-                '\nИспользуйте наушники, чтобы избежать свиста. Включить микрофон?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-            self.listen.setChecked(False)
             return
         if self.recording:
             self._open_output()

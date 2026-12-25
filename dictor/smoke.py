@@ -10,7 +10,7 @@ import wave
 import miniaudio
 from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QFileDialog, QMessageBox
+from PySide6.QtWidgets import QFileDialog
 
 from .audio import AudioSystem
 from .files import RATE
@@ -34,9 +34,15 @@ def check_window(window, folder, alternate):
     assert window.microphones
     window.mic_box.setCurrentIndex(1)
     assert not window.listen.isChecked() and window.preset.currentIndex() == 0
-    window.preset.setCurrentIndex(2)
-    with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+    with patch.object(window.audio, 'playback', side_effect=miniaudio.MiniaudioError('offline')):
         window.listen.click()
+        assert not window.listen.isChecked() and not window.preview and not window.monitor.device
+    window.listen.click()
+    assert window.listen.isChecked() and window.preview
+    window.listen.click()
+    assert not window.listen.isChecked() and not window.preview and not window.monitor.device
+    window.preset.setCurrentIndex(2)
+    window.listen.click()
     assert window.preview and window.monitor.device, window.status.text()
     yield from wait_for(lambda: window.preview.frames > 1000)
     assert not items() and 'без записи' in window.state.text()
@@ -51,8 +57,7 @@ def check_window(window, folder, alternate):
             QTest.keyClick(window, Qt.Key.Key_F9)
         assert window.recording is not None, window.status.text()
         if index == 1:
-            with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
-                window.listen.click()
+            window.listen.click()
             assert window.monitor.device
             window.listen.click()
             assert not window.monitor.device and window.recording
