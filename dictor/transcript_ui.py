@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt, QThread, QStandardPaths, Signal
 from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout)
 
-from .transcribe import CUDA, MODELS, Cancelled, has_cuda, save_text, transcribe
+from .transcribe import CUDA, MODELS, Cancelled, InvalidCache, has_cuda, save_text, transcribe
 from .trash import identity
 from .diagnostics import log, failure
 
@@ -16,6 +16,7 @@ class Job(QThread):
         self.args = args
         self.result = None
         self.error = ''
+        self.invalid = None
 
     def run(self):
         try:
@@ -24,6 +25,10 @@ class Job(QThread):
         except Cancelled:
             log.info('transcription.cancelled')
             self.error = 'Расшифровка отменена.'
+        except InvalidCache as exc:
+            self.invalid = exc.spec
+            self.error = str(exc)
+            failure('transcription.cache', exc)
         except RuntimeError as exc:
             failure('transcription.failed', exc)
             self.error = str(exc)
@@ -40,6 +45,7 @@ class Transcript(QDialog):
         self.cache = Path(QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.AppLocalDataLocation)) / 'whisper'
         self.job = None
+        self.unusable = set()
         self.cancelled = False
         self.setWindowTitle('Расшифровка')
         self.resize(510, 450)
@@ -101,7 +107,7 @@ class Transcript(QDialog):
         self.downloads = []
         for spec in items:
             try:
-                if (self.cache / spec[0]).stat().st_size == spec[1]:
+                if spec not in self.unusable and (self.cache / spec[0]).stat().st_size == spec[1]:
                     continue
             except OSError:
                 pass
@@ -146,6 +152,10 @@ class Transcript(QDialog):
     def _finished(self):
         job, self.job = self.job, None
         self._busy(False)
+        if job.invalid:
+            self.unusable.add(job.invalid)
+        elif job.result is not None:
+            self.unusable.difference_update(self.downloads)
         self._configure()
         if self.cancelled:
             self.status.setText('Расшифровка отменена.')

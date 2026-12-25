@@ -48,12 +48,12 @@ jobs:
       - name: Сборка
         run: python -m PyInstaller --noconfirm Dictor.spec
       - name: Установка предыдущего выпуска для проверки обновления
-        if: runner.os == 'Windows' && contains(github.event.head_commit.message, '[release v0.2.5]')
+        if: runner.os == 'Windows' && contains(github.event.head_commit.message, '[release v0.2.6]')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.2.4 --repo "$env:GITHUB_REPOSITORY" -p '*.exe' -p SHA256SUMS.txt -D previous
+          gh release download v0.2.5 --repo "$env:GITHUB_REPOSITORY" -p '*.exe' -p SHA256SUMS.txt -D previous
           if ($LASTEXITCODE) { throw 'Download failed' }
           $exe = 'previous/Dictor-Windows-x64-Setup.exe'
           $hash = (Get-FileHash $exe).Hash
@@ -75,13 +75,13 @@ jobs:
           if (Test-Path previous) {
             if ((Get-ItemPropertyValue 'HKCU:\Software\Dictor\Dictor' -Name format) -ne 'mp3') { throw 'Lost settings' }
             $version = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.mdosuzhev.dictor_is1' -Name DisplayVersion
-            if ($version -ne '0.2.5') { throw 'Unexpected installed version' }
+            if ($version -ne '0.2.6') { throw 'Unexpected installed version' }
           }
           $env:DICTOR_ASR_TEST = "$env:GITHUB_WORKSPACE/asr-test"
           $test = Start-Process "$env:LOCALAPPDATA\Programs\Dictor\Dictor.exe" -ArgumentList '--smoke-test' -Wait -PassThru
           if ($test.ExitCode) { throw 'Installed app failed' }
           $log = "$env:LOCALAPPDATA\Programs\Dictor\logs\dictor.log"
-          if (!(Select-String -LiteralPath $log -SimpleMatch 'app.start version=0.2.5')) { throw 'Missing startup log' }
+          if (!(Select-String -LiteralPath $log -SimpleMatch 'app.start version=0.2.6')) { throw 'Missing startup log' }
           if (!(Select-String -LiteralPath $log -SimpleMatch 'inference.exit backend=cpu code=0')) { throw 'Missing recognition log' }
       - uses: actions/upload-artifact@v7
         with:
@@ -92,11 +92,19 @@ jobs:
 
   release:
     needs: build
-    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.2.5]')
+    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.2.6]')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Проверка моделей Whisper для резервной загрузки
+        run: python release_models.py
       - uses: actions/download-artifact@v6
         with:
           merge-multiple: true
@@ -104,5 +112,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test -s Dictor-Windows-x64-Setup.exe
-          sha256sum Dictor-Windows-x64-Setup.exe | tee SHA256SUMS.txt
-          gh release create v0.2.5 Dictor-Windows-x64-Setup.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.5 · Windows" --notes "Диагностический патч для Windows. Журнал logs/dictor.log рядом с Dictor.exe хранит этапы загрузки моделей и локального распознавания. Логи не отправляются автоматически. Алгоритм расшифровки не менялся. Закройте приложение и запустите Setup поверх предыдущей версии. Возможны предупреждения SmartScreen."
+          sha256sum Dictor-Windows-x64-Setup.exe ggml-*.bin | tee SHA256SUMS.txt
+          gh release create v0.2.6 Dictor-Windows-x64-Setup.exe SHA256SUMS.txt MODEL-LICENSE.txt ggml-*.bin --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.6 · Windows" --notes "Установите Setup поверх старой версии. Dictor скачивает выбранную модель с GitHub и при сбое пробует Hugging Face. Файлы .bin отдельно скачивать не требуется. Модели Whisper от OpenAI в формате GGML из https://huggingface.co/ggerganov/whisper.cpp распространяются по лицензии MIT (MODEL-LICENSE.txt). Распознавание локальное. Установщик без доверенной подписи, возможны предупреждения SmartScreen."

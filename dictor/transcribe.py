@@ -1,5 +1,6 @@
 """Local Whisper inference. Network functions only receive fixed public dependencies."""
 import hashlib
+from http.client import HTTPException
 import os
 from pathlib import Path
 import re
@@ -18,17 +19,23 @@ import miniaudio
 from .trash import identity
 from .diagnostics import endpoint, failure, free_mb, log as events
 
-MODEL_ROOT = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/'
-MODELS = {
-    'Small · стандарт': ('ggml-small-q5_1.bin', 190085487, 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'),
-    'Medium · качество': ('ggml-medium-q5_0.bin', 539212467, '19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f'),
-    'Base · быстро': ('ggml-base-q5_1.bin', 59707625, '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898'),
-}
+from .model_catalog import MODEL_ROOT, MIRROR, MODELS
+
 CUDA = ('whisper-cublas-12.4.0-bin-x64.zip', 459854042,
         'c12a563333d3c3707be70754dc0e87c1cb58aa6333a87055bbcf9b524488dfb0')
 ENGINE_ROOT = 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/'
 CPU = (Path(sys.executable).parent if getattr(sys, 'frozen', False)
        else Path(__file__).resolve().parent.parent) / 'whisper' / 'whisper-cli.exe'
+
+
+class SourceError(RuntimeError):
+    pass
+
+
+class InvalidCache(RuntimeError):
+    def __init__(self, spec):
+        self.spec = spec
+        super().__init__('Файл отсутствует или повреждён. Нажмите «Скачать», чтобы получить его заново.')
 
 
 class Cancelled(Exception):
@@ -67,7 +74,7 @@ def ensure_file(folder, url, spec, report, cancel, allow_download):
             events.warning('cache.sha256_mismatch name=%s', name)
     if not allow_download:
         events.warning('cache.unavailable name=%s', name)
-        raise RuntimeError('Файл модели повреждён или отсутствует. Выберите повторную загрузку.')
+        raise InvalidCache(spec)
     partial = None
     stage = 'download.tempfile'
     received = 0
@@ -76,10 +83,12 @@ def ensure_file(folder, url, spec, report, cancel, allow_download):
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
             partial = Path(out.name)
             sha = hashlib.sha256()
-            label = 'CUDA' if spec == CUDA else 'Whisper'
+            service = 'GitHub' if url.startswith('https://github.com/') else 'Hugging Face'
+            label = ('CUDA' if spec == CUDA else 'Whisper') + ' · ' + service
             report('Подключение · ' + label, -1)
             stage = 'download.tls_context'
-            context = ssl.create_default_context(cafile=certifi.where())
+            context = ssl.create_default_context()
+            context.load_verify_locations(cafile=certifi.where())
             stage = 'download.connect'
             events.info('download.start host=%s timeout_s=25', endpoint(url))
             with urllib.request.urlopen(url + name, timeout=25, context=context) as response:
@@ -122,12 +131,33 @@ def ensure_file(folder, url, spec, report, cancel, allow_download):
         events.error('download.failed stage=%s bytes=%d elapsed_s=%.2f free_mb=%d',
                      stage, received, time.monotonic()-started, free_mb(folder))
         failure(stage, exc)
+        if stage in ('download.connect', 'download.read', 'download.oversize',
+                     'download.size', 'download.sha256') and isinstance(exc, (OSError, ValueError, HTTPException)):
+            raise SourceError('Источник не ответил или файл не прошёл проверку.') from exc
         if not isinstance(exc, (OSError, ValueError)):
             raise
-        raise RuntimeError('Не удалось загрузить и проверить файл. Проверьте сеть и место на диске.') from exc
+        raise RuntimeError('Не удалось сохранить файл. Проверьте права на запись и место на диске.') from exc
     finally:
         if partial:
             partial.unlink(missing_ok=True)
+
+
+def ensure_model(cache, spec, report, cancel, allow_download):
+    # Consent covers only this model. Both hosts must return identical verified bytes.
+    try:
+        return ensure_file(cache, MIRROR, spec, report, cancel, allow_download)
+    except SourceError:
+        check(cancel)
+        if not allow_download:
+            raise
+        events.warning('model.fallback from=github.com to=huggingface.co')
+        report('GitHub недоступен. Пробую Hugging Face…', -1)
+    try:
+        return ensure_file(cache, MODEL_ROOT, spec, report, cancel, True)
+    except SourceError as exc:
+        raise SourceError('Модель не удалось получить с GitHub и Hugging Face. '
+                          'Повторите позже или скопируйте ' + spec[0] +
+                          ' в %LOCALAPPDATA%\\Dictor\\Dictor\\whisper.') from exc
 
 
 def prepare_audio(source, output, cancel):
@@ -192,7 +222,7 @@ def recognize(exe, work, model, lang, gpu, report, cancel):
 def transcribe(source, original, cache, spec, lang, gpu, downloads, report, cancel):
     events.info('transcription.start model=%s language=%s gpu=%s', spec[0], lang, gpu)
     cache.mkdir(parents=True, exist_ok=True)
-    model = ensure_file(cache, MODEL_ROOT, spec, report, cancel, spec in downloads)
+    model = ensure_model(cache, spec, report, cancel, spec in downloads)
     with tempfile.TemporaryDirectory(dir=cache) as temp:
         work = Path(temp)
         if original != identity(source, source.parent):
