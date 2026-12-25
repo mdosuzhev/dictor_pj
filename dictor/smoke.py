@@ -10,7 +10,7 @@ import wave
 import miniaudio
 from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from .audio import AudioSystem
 from .files import RATE
@@ -33,6 +33,15 @@ def check_window(window, folder, alternate):
     assert not panel.play_button.isEnabled()
     assert window.microphones
     window.mic_box.setCurrentIndex(1)
+    assert not window.listen.isChecked() and window.preset.currentIndex() == 0
+    window.preset.setCurrentIndex(2)
+    with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+        window.listen.click()
+    assert window.preview and window.monitor.device, window.status.text()
+    yield from wait_for(lambda: window.preview.frames > 1000)
+    assert not items()
+    window.volume.setValue(30)
+    assert window.monitor.volume == .3
     recorded = []
     for index, extension in enumerate(('wav', 'mp3')):
         window.format_box.setCurrentIndex(index)
@@ -48,6 +57,7 @@ def check_window(window, folder, alternate):
         else:
             window.record_button.click()
         yield from wait_for(lambda: window.recording is None)
+        assert not window.monitor.device and not window.preview
         path = panel.selected
         assert path is not None and path.suffix == '.' + extension, window.status.text()
         assert path.name.startswith(f'Запись {index + 1} ')

@@ -6,10 +6,11 @@ import miniaudio
 from PySide6.QtCore import QPointF, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QSlider, QMessageBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
-from .audio import AudioSystem, CaptureUnavailable, Player, Recording
+from .voice import PRESETS
+from .audio import Monitor, AudioSystem, CaptureUnavailable, Player, Recording
 from .files import BITRATE, FORMATS, RATE
 from .recordings import RecordingsPanel
 
@@ -114,6 +115,9 @@ class DictorWindow(QWidget):
         self.audio = audio or AudioSystem()
         self.settings = settings if settings is not None else QSettings()
         self.ask_permission = ask_permission and sys.platform == 'darwin'
+        self.preview = None
+        self.monitor = Monitor()
+        self.request_preview = False
         self.recording = None
         self.player = Player(self.audio)
         self.permission_pending = False
@@ -218,6 +222,29 @@ class DictorWindow(QWidget):
         format_column.addWidget(self.format_box)
         settings_row.addLayout(format_column)
         layout.addLayout(settings_row)
+        voice = QHBoxLayout()
+        self.preset = ChevronBox()
+        self.preset.addItems(list(PRESETS))
+        self.preset.setToolTip('Речь — фильтр низких частот, компрессор и лимитер.\n'
+                               'Шумная комната — дополнительно приглушает паузы.')
+        voice.addWidget(self.preset, 1)
+        self.listen = QPushButton('🎧  Слышать себя')
+        self.listen.setCheckable(True)
+        self.listen.clicked.connect(self._listen)
+        voice.addWidget(self.listen)
+        layout.addLayout(voice)
+        output = QHBoxLayout()
+        self.output = ChevronBox()
+        self.output.setAccessibleName('Выход наушников')
+        self.output.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        output.addWidget(self.output, 1)
+        self.volume = QSlider(Qt.Orientation.Horizontal)
+        self.volume.setAccessibleName('Громкость наушников')
+        self.volume.setRange(0, 100)
+        self.volume.setValue(20)
+        self.volume.valueChanged.connect(self._volume)
+        output.addWidget(self.volume)
+        layout.addLayout(output)
 
         folder_column = QVBoxLayout()
         folder_column.setSpacing(5)
@@ -236,6 +263,10 @@ class DictorWindow(QWidget):
         actions = QHBoxLayout()
         self.open_button = QPushButton('Открыть папку')
         self.open_button.clicked.connect(self._open_folder)
+        updates = QPushButton('Проверить обновления')
+        updates.setToolTip('Dictor 0.2.0 • Открыть последний релиз в браузере')
+        updates.clicked.connect(self._updates)
+        actions.addWidget(updates)
         actions.addStretch()
         actions.addWidget(self.open_button)
         layout.addLayout(actions)
@@ -273,7 +304,64 @@ class DictorWindow(QWidget):
         self.settings.setValue('microphone/name', self.preferred_name)
         self.settings.sync()
 
+    def _updates(self):
+        if not QDesktopServices.openUrl(QUrl('https://github.com/mdosuzhev/dictor_pj/releases/latest')):
+            self._status('Не удалось открыть GitHub в браузере.', error=True)
+
+    def _volume(self, value):
+        self.monitor.volume = value / 100
+
+    def _listen(self, checked):
+        if not checked:
+            self._mute()
+            return
+        if QMessageBox.question(self, 'Наушники',
+                'Выход: ' + self.output.currentText() +
+                '\nИспользуйте наушники, чтобы избежать свиста. Включить микрофон?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            self.listen.setChecked(False)
+            return
+        if self.recording:
+            self._open_output()
+        else:
+            self._authorize(True)
+
+    def _open_output(self):
+        try:
+            self.monitor.start(self.audio, self.output.currentData())
+        except Exception:
+            self._mute()
+            self._status('Не удалось подключить наушники.', error=True)
+            return False
+        self.listen.setText('🎧  Выключить')
+        self._update_controls()
+        return True
+
+    def _stop_preview(self):
+        if self.preview:
+            self.preview.stop()
+            self.preview.thread.join()
+            self.preview = None
+            self.meter.set_level(0)
+
+    def _mute(self):
+        self._stop_preview()
+        self.monitor.stop()
+        self.listen.setChecked(False)
+        self.listen.setText('🎧  Слышать себя')
+        self._update_controls()
+
     def _refresh_microphones(self):
+        if not self.monitor.device:
+            old = self.output.currentText()
+            self.output.clear()
+            try:
+                for out in self.audio.microphones(outputs=True):
+                    self.output.addItem(out.name, out)
+            except miniaudio.MiniaudioError:
+                pass
+            self.output.setCurrentIndex(max(0, self.output.findText(old)))
         try:
             microphones = self.audio.microphones()
         except miniaudio.MiniaudioError:
@@ -325,6 +413,10 @@ class DictorWindow(QWidget):
             return
         if self.permission_pending:
             return
+        self._authorize(False)
+
+    def _authorize(self, preview):
+        self.request_preview = preview
         if self.ask_permission:
             status = AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeAudio)
             if status == AVAuthorizationStatusNotDetermined:
@@ -350,18 +442,28 @@ class DictorWindow(QWidget):
             self._permission_error()
 
     def _permission_error(self):
+        self._mute()
         self._status('Разрешите «Диктофону» доступ в Системных настройках → '
                      'Конфиденциальность и безопасность → Микрофон.', error=True)
 
     def _start_recording(self):
+        self._stop_preview()
         self._refresh_microphones()
         if not self.microphones or (self.preferred_mic and self.preferred_mic not in self.microphones):
+            self._mute()
             return
         self.player.stop()
+        if self.request_preview:
+            if self._open_output():
+                self.preview = Recording(self.audio, self.microphones.get(self.preferred_mic),
+                                         None, '', self.preset.currentText(), self.monitor)
+                self.preview.start()
+            return
         self.clock.setText('00:00')
         self._status('')
         self.recording = Recording(self.audio, self.microphones.get(self.preferred_mic),
-                                   self.folder, self.format_box.currentData())
+                                   self.folder, self.format_box.currentData(),
+                                   self.preset.currentText(), self.monitor)
         self.recording.start()
         self._update_controls()
 
@@ -374,6 +476,8 @@ class DictorWindow(QWidget):
             self._play_recording(path)
 
     def _play_recording(self, path):
+        if self.preview:
+            self._mute()
         if self.recording is not None or self.permission_pending:
             return
         try:
@@ -392,6 +496,14 @@ class DictorWindow(QWidget):
         self._update_playback_controls()
 
     def _tick(self):
+        if self.monitor.failed.is_set() and self.monitor.device:
+            self._mute()
+            self._status('Наушники отключены.', error=True)
+        if self.preview:
+            self.meter.set_level(self.preview.level)
+            if self.preview.result is not None:
+                self._mute()
+                self._status('Микрофон недоступен.', error=True)
         recording = self.recording
         if recording is not None:
             seconds = recording.frames // RATE
@@ -400,6 +512,7 @@ class DictorWindow(QWidget):
             self._update_record_button()
             if recording.result is not None:
                 self.recording = None
+                self._mute()
                 self._finish_recording(recording.result)
                 self._update_controls()
                 if self.closing:
@@ -450,6 +563,12 @@ class DictorWindow(QWidget):
         self._update_record_button()
         for control in (self.mic_box, self.format_box, self.refresh_button, self.folder_button):
             control.setEnabled(not busy)
+        active = self.monitor.device is not None
+        self.output.setEnabled(not active and not self.permission_pending)
+        self.listen.setEnabled(not self.permission_pending and self.output.count() > 0)
+        self.preset.setEnabled(not busy and not active)
+        self.mic_box.setEnabled(not busy and not active)
+        self.refresh_button.setEnabled(not busy and not active)
         self._update_playback_controls()
 
     def _update_playback_controls(self):
@@ -460,6 +579,7 @@ class DictorWindow(QWidget):
 
     def closeEvent(self, event):
         self.closing = True
+        self._mute()
         if self.recording is not None:
             self.recording.stop()
             self._update_controls()

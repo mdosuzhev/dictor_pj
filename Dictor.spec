@@ -13,7 +13,7 @@ if mac:
         app_dir,
         name='Диктофон.app',
         bundle_identifier='com.mdosuzhev.dictor',
-        version='0.1.0',
+        version='0.2.0',
         info_plist={
             'CFBundleDisplayName': 'Диктофон',
             'NSMicrophoneUsageDescription': 'Доступ к микрофону нужен для записи вашего голоса.',

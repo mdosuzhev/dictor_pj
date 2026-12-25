@@ -1,6 +1,11 @@
 from dataclasses import dataclass
 from datetime import date
+from array import array
+from collections import deque
+from contextlib import nullcontext
 import hashlib
+
+from .voice import Voice
 from pathlib import Path
 import queue
 import sys
@@ -28,8 +33,9 @@ class AudioSystem:
             }.get(sys.platform, [miniaudio.Backend.PULSEAUDIO, miniaudio.Backend.ALSA])
         self.backends = backends
 
-    def microphones(self) -> list[Microphone]:
-        devices = miniaudio.Devices(self.backends).get_captures()
+    def microphones(self, *, outputs=False) -> list[Microphone]:
+        api = miniaudio.Devices(self.backends)
+        devices = api.get_playbacks() if outputs else api.get_captures()
         microphones = []
         for item in devices:
             identity = bytes(miniaudio.ffi.buffer(item['id']))
@@ -45,14 +51,15 @@ class AudioSystem:
     def capture(self, microphone: Microphone | None):
         return miniaudio.CaptureDevice(
             input_format=miniaudio.SampleFormat.SIGNED16, nchannels=CHANNELS,
-            sample_rate=RATE, buffersize_msec=20, backends=self.backends,
+            sample_rate=RATE, buffersize_msec=10, backends=self.backends,
             device_id=microphone.device_id if microphone else None, app_name='Dictor',
         )
 
-    def playback(self):
+    def playback(self, output=None):
         return miniaudio.PlaybackDevice(
             output_format=miniaudio.SampleFormat.SIGNED16, nchannels=CHANNELS,
-            sample_rate=RATE, buffersize_msec=40, backends=self.backends, app_name='Dictor',
+            sample_rate=RATE, device_id=output.device_id if output else None,
+            buffersize_msec=10 if output else 40, backends=self.backends, app_name='Dictor',
         )
 
 
@@ -67,9 +74,53 @@ class CaptureUnavailable(Exception):
     pass
 
 
+class Monitor:
+    def __init__(self):
+        self.device = None
+        self.volume = .2
+        self.failed = threading.Event()
+
+    def start(self, audio, output):
+        self.stop()
+        self.failed.clear()
+        self.queue = deque(maxlen=3)
+        stream = self._stream()
+        next(stream)
+        self.device = audio.playback(output)
+        self.device.stop_callback = self.failed.set
+        try:
+            self.device.start(stream)
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self):
+        if self.device:
+            self.device.stop_callback = None
+            self.device.close()
+            self.device = None
+
+    def feed(self, samples):
+        if self.device:
+            self.queue.append(samples)
+
+    def _stream(self):
+        pending = array('h')
+        count = yield
+        while True:
+            while len(pending) < count and self.queue:
+                pending.extend(self.queue.popleft())
+            volume = self.volume
+            data = array('h', (int(x * volume) for x in pending[:count]))
+            del pending[:count]
+            count = yield data.tobytes().ljust(count * SAMPLE_WIDTH, bytes(1))
+
+
 class Recording:
     def __init__(self, audio: AudioSystem, microphone: Microphone | None,
-                 folder: Path, file_format: str):
+                 folder: Path | None, file_format: str, preset='Без обработки', monitor=None):
+        self.voice = Voice(preset)
+        self.monitor = monitor
         self.audio = audio
         self.microphone = microphone
         self.folder = folder
@@ -107,7 +158,8 @@ class Recording:
             self.result = RecordingResult(error=error)
 
     def _record(self) -> RecordingResult:
-        with TakeWriter(self.folder, self.day, self.file_format) as writer:
+        context = TakeWriter(self.folder, self.day, self.file_format) if self.folder else nullcontext()
+        with context as writer:
             if self.stop_requested.is_set():
                 return RecordingResult()
             try:
@@ -128,6 +180,8 @@ class Recording:
                 interrupted = self._capture_packets(writer)
             while not self.packets.empty():
                 self._write(writer, self.packets.get_nowait())
+            if writer is None:
+                return RecordingResult(interrupted=interrupted)
             if interrupted and not writer.frames:
                 raise CaptureUnavailable()
             return RecordingResult(writer.finish(), interrupted)
@@ -148,8 +202,12 @@ class Recording:
         return self.overrun.is_set() or self.device_stopped.is_set()
 
     def _write(self, writer: TakeWriter, samples) -> None:
-        writer.write(samples.tobytes())
-        self.frames = writer.frames
+        samples = self.voice.process(samples)
+        if self.monitor:
+            self.monitor.feed(samples)
+        if writer:
+            writer.write(samples.tobytes())
+        self.frames += len(samples)
         self.level = max(max(samples), -min(samples)) / 32768
 
 

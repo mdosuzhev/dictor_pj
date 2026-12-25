@@ -20,11 +20,11 @@ jobs:
           - platform: Windows x64
             runner: windows-2025
             architecture: x64
-            archive: Dictor-Windows-x64.zip
+            archive: Dictor-Windows-x64-Setup.exe
           - platform: macOS Apple Silicon
             runner: macos-15
             architecture: arm64
-            archive: Dictor-macOS-arm64.zip
+            archive: Dictor-macOS-arm64.dmg
     env:
       PYTHONUTF8: '1'
       QT_QPA_PLATFORM: offscreen
@@ -48,7 +48,12 @@ jobs:
         run: |
           $app = Start-Process -FilePath 'dist/Dictor/Dictor.exe' -ArgumentList '--smoke-test' -Wait -PassThru
           if ($app.ExitCode -ne 0) { throw "Dictor smoke test exited with $($app.ExitCode)" }
-          Compress-Archive -LiteralPath 'dist/Dictor' -DestinationPath '${{ matrix.archive }}'
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" Dictor.iss
+          if ($LASTEXITCODE) { throw 'ISCC failed' }
+          $setup = Start-Process -FilePath '.\Dictor-Windows-x64-Setup.exe' -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($setup.ExitCode) { throw 'Installation failed' }
+          $test = Start-Process "$env:LOCALAPPDATA\Programs\Dictor\Dictor.exe" -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($test.ExitCode) { throw 'Installed app failed' }
       - name: Проверка и упаковка macOS
         if: runner.os == 'macOS'
         shell: bash
@@ -60,10 +65,35 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$RUNNER_TEMP/dictor-entitlements.plist")" = true
           test "$(lipo -archs "$bundle/Contents/MacOS/Dictor")" = arm64
           "$bundle/Contents/MacOS/Dictor" --smoke-test
-          ditto -c -k --sequesterRsrc --keepParent "$bundle" '${{ matrix.archive }}'
+          mkdir image
+          ditto "$bundle" "image/Диктофон.app"
+          ln -s /Applications image/Applications
+          hdiutil create -volname Dictor -srcfolder image -format UDZO Dictor-macOS-arm64.dmg
+          hdiutil verify Dictor-macOS-arm64.dmg
+          hdiutil attach -readonly -nobrowse Dictor-macOS-arm64.dmg
+          "/Volumes/Dictor/Диктофон.app/Contents/MacOS/Dictor" --smoke-test
+          hdiutil detach /Volumes/Dictor
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ matrix.archive }}
-          archive: false
+          name: ${{ matrix.architecture }}
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release v0.2.0]')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -s Dictor-Windows-x64-Setup.exe
+          test -s Dictor-macOS-arm64.dmg
+          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          gh release create v0.2.0 *.exe *.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.0" --notes "Наушники и обработка речи. Закройте Dictor и запустите Setup на Windows или перенесите приложение из DMG в Applications с заменой на Mac. Нет доверенной подписи Windows и нотарификации Apple. Возможны предупреждения SmartScreen и Gatekeeper."
