@@ -11,7 +11,7 @@ import wave
 import miniaudio
 from PySide6.QtCore import QPoint, QSettings, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from .audio import AudioSystem
 from .files import RATE
@@ -32,6 +32,7 @@ def check_window(window, folder, alternate):
 
     assert not items()
     assert not panel.play_button.isEnabled()
+    assert not panel.rename_button.isEnabled() and not panel.transcribe_button.isEnabled()
     assert window.microphones
     window.mic_box.setCurrentIndex(1)
     assert not window.listen.isChecked() and window.plugins.preset.currentIndex() == 0
@@ -73,6 +74,7 @@ def check_window(window, folder, alternate):
         else:
             QTest.keyClick(window, Qt.Key.Key_F9)
         assert window.recording is not None, window.status.text()
+        assert not panel.rename_button.isEnabled() and not panel.transcribe_button.isEnabled()
         assert not window.plugins.isEnabled() and not panel.delete_button.isEnabled()
         if index == 1:
             window.listen.click()
@@ -114,6 +116,14 @@ def check_window(window, folder, alternate):
     QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar.rect().center())
     assert .46 < window.player.position / bar.duration < .54 and window.player.paused
     assert '/' in panel.time.text()
+    paused_at = window.player.position
+    with patch.object(QInputDialog, 'exec', return_value=1):
+        # Real keyboard interaction is tested separately. Keep headless CI deterministic.
+        with patch.object(QInputDialog, 'textValue', return_value='Звук 1'):
+            panel.rename_button.click()
+    wav_path = folder / 'Звук 1.wav'
+    assert panel.selected == wav_path and window.player.path == wav_path
+    assert window.player.position == paused_at and window.player.paused
     resume_at = monotonic() + 1.25
     yield from wait_for(lambda: monotonic() >= resume_at)
     assert window.player.path == wav_path and window.player.paused
@@ -134,6 +144,47 @@ def check_window(window, folder, alternate):
     panel.play_button.click()
     assert window.player.path == mp3_path
 
+    with patch.object(QInputDialog, 'exec', return_value=1), patch.object(QInputDialog, 'textValue', return_value='Речь 2'):
+        panel.rename_button.click()
+    mp3_path = folder / 'Речь 2.mp3'
+    assert panel.selected == mp3_path and window.player.path == mp3_path and not window.player.paused
+    panel.transcribe_button.click()
+    transcript = window.transcript
+    assert transcript and not panel.delete_button.isEnabled()
+    assert window.record_button.isEnabled()
+    with patch('dictor.transcript_ui.transcribe', return_value='Локальный текст'):
+        transcript.start.click()
+        yield from wait_for(lambda: transcript.job is None)
+    assert transcript.editor.toPlainText() == 'Локальный текст'
+    transcript.editor.setPlainText('Правка')
+    transcript.save.click()
+    text_path = mp3_path.with_suffix('.txt')
+    assert text_path.read_text(encoding='utf-8') == 'Правка'
+    transcript.editor.setPlainText('Вторая правка')
+    with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
+        transcript.save.click()
+    assert text_path.read_text(encoding='utf-8') == 'Правка'
+    with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+        transcript.save.click()
+    assert text_path.read_text(encoding='utf-8') == 'Вторая правка'
+    transcript.close()
+    assert panel.rename_button.isEnabled()
+    if fixture := os.getenv('DICTOR_ASR_TEST'):
+        speech = folder / 'Тест речи.wav'
+        shutil.copyfile(Path(fixture) / 'jfk.wav', speech)
+        panel.refresh(select=speech)
+        panel.transcribe_button.click()
+        transcript = window.transcript
+        transcript.cache = Path(fixture)
+        transcript.model.setCurrentText('Base · быстро')
+        transcript.language.setCurrentIndex(1)
+        assert not transcript.downloads
+        transcript.start.click()
+        yield from wait_for(lambda: transcript.job is None)
+        assert 'country' in transcript.editor.toPlainText().lower(), transcript.status.text()
+        transcript.save.click()
+        assert 'country' in speech.with_suffix('.txt').read_text(encoding='utf-8').lower()
+        transcript.close()
     alternate_path = alternate / 'Ранее записанный дубль.MP3'
     shutil.copyfile(mp3_path, alternate_path)
     with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(alternate)):
@@ -187,7 +238,7 @@ def run(app):
         window.show()
         scenario = check_window(window, folder, alternate)
         done = object()
-        deadline = monotonic() + 20
+        deadline = monotonic() + (110 if os.getenv('DICTOR_ASR_TEST') else 20)
 
         def advance():
             try:

@@ -1,7 +1,7 @@
 [Setup]
 AppId=com.mdosuzhev.dictor
 AppName=Dictor
-AppVersion=0.2.3
+AppVersion=0.2.4
 DefaultDirName={localappdata}\Programs\Dictor
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -16,7 +16,10 @@ SetupIconFile=Dictor.ico
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Files]
 Source: "dist\Dictor\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "Dictor.ico"; DestDir: "{app}"; DestName: "Dictor-Speaker.ico"; Flags: ignoreversion
+Source: "whisper\*"; DestDir: "{app}\whisper"; Flags: ignoreversion
+Source: "WHISPER-LICENSE.txt"; DestDir: "{app}\whisper"; Flags: ignoreversion
 [Icons]
-Name: "{autoprograms}\Dictor"; Filename: "{app}\Dictor.exe"; AppUserModelID: "com.mdosuzhev.dictor"
+Name: "{autoprograms}\Dictor"; Filename: "{app}\Dictor.exe"; IconFilename: "{app}\Dictor-Speaker.ico"; AppUserModelID: "com.mdosuzhev.dictor"
 [Run]
 Filename: "{app}\Dictor.exe"; Description: "Запустить Dictor"; Flags: nowait postinstall skipifsilent

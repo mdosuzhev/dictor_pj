@@ -127,7 +127,15 @@ class RecordingsPanel(QFrame):
         layout.addLayout(actions)
         self.delete_button = QPushButton('В корзину')
         self.delete_button.setToolTip('Переместить выбранную запись в корзину')
-        layout.addWidget(self.delete_button)
+        manage = QHBoxLayout()
+        self.rename_button = QPushButton('Переименовать')
+        self.rename_button.setShortcut('F2')
+        self.rename_button.setToolTip('Переименовать выбранную запись (F2)')
+        manage.addWidget(self.rename_button, 1)
+        manage.addWidget(self.delete_button)
+        layout.addLayout(manage)
+        self.transcribe_button = QPushButton('Расшифровать')
+        layout.addWidget(self.transcribe_button)
 
     def _show_time(self):
         bar = self.timeline
@@ -164,7 +172,8 @@ class RecordingsPanel(QFrame):
         self._watch_folder()
         self.content.setCurrentWidget(self.list if paths else self.empty)
 
-        if paths == self._paths and (select is None or select == current):
+        if (paths == self._paths and (select is None or select == current)
+                and all(a.name == b.name for a, b in zip(paths, self._paths))):
             return
         self._paths = paths
         selected = select if select in paths else current
@@ -198,6 +207,8 @@ class RecordingsPanel(QFrame):
         self.play_button.setEnabled(not busy and selected is not None)
         self.stop_button.setEnabled(path is not None)
         self.list.setEnabled(not busy)
+        self.transcribe_button.setEnabled(not busy and selected is not None)
+        self.rename_button.setEnabled(not busy and selected is not None)
         self.delete_button.setEnabled(not busy and selected is not None)
         self.timeline.setEnabled(path is not None)
         if path is None:

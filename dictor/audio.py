@@ -260,13 +260,16 @@ class Player:
         self.finish_at = None
         self.error = None
 
-    def play(self, path: Path) -> None:
+    def play(self, path: Path, *, frame=0, paused=False) -> None:
         self.stop()
         self.error = None
         try:
             info = miniaudio.get_file_info(str(path))
             self.duration = max(1, round(info.duration * RATE))
-            self.decoder = miniaudio.stream_file(str(path), nchannels=CHANNELS, sample_rate=RATE)
+            self.position = min(max(0, frame), self.duration - 1)
+            self.paused = paused
+            self.decoder = miniaudio.stream_file(str(path), nchannels=CHANNELS, sample_rate=RATE,
+                                                  seek_frame=self.position)
             self.path = path
             self.device = self.audio.playback()
             self.device.stop_callback = self._device_stopped

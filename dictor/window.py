@@ -6,12 +6,14 @@ import miniaudio
 from PySide6.QtCore import QPointF, QRectF, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
-    QMessageBox, QSlider, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QInputDialog, QMessageBox, QSlider, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 from .updates import Updates, VERSION
 from .voice import Voice
 from .plugins import Plugins
+from .transcript_ui import Transcript
+from .rename import destination, rename_take
 from .trash import identity, recycle
 from .themes import stylesheet, caption
 from .audio import Monitor, AudioSystem, CaptureUnavailable, Player, Recording
@@ -117,6 +119,9 @@ class DictorWindow(QWidget):
 
         self.recordings = RecordingsPanel()
         self.recordings.timeline.requested.connect(self._seek)
+        self.transcript = None
+        self.recordings.transcribe_button.clicked.connect(self._transcribe)
+        self.recordings.rename_button.clicked.connect(self._rename_take)
         self.recordings.delete_button.clicked.connect(self._delete_take)
         self.recordings.play_button.clicked.connect(self._toggle_playback)
         self.recordings.stop_button.clicked.connect(self._stop_playback)
@@ -506,6 +511,86 @@ class DictorWindow(QWidget):
         box.exec()
         return box.clickedButton() == trash
 
+    def _transcribe(self):
+        if self.transcript:
+            self.transcript.showNormal()
+            self.transcript.raise_()
+            self.transcript.activateWindow()
+            return
+        path = self.recordings.selected
+        if self.recording or self.permission_pending or not path:
+            return
+        try:
+            self.transcript = Transcript(self, path, ChevronBox)
+        except OSError:
+            self._status('Не удалось открыть запись.', error=True)
+            return
+        self.transcript.finished.connect(self._transcript_closed)
+        self.transcript.show()
+        self._update_controls()
+
+    def _transcript_closed(self):
+        self.transcript.deleteLater()
+        self.transcript = None
+        self._update_controls()
+
+    def _rename_take(self):
+        source = self.recordings.selected
+        if not source or self.recording or self.permission_pending:
+            return
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle('Переименовать запись')
+        dialog.setTextValue(source.stem)
+        dialog.setOkButtonText('Переименовать')
+        dialog.setCancelButtonText('Отмена')
+        dialog.setMinimumWidth(360)
+        message = f'Новое имя без расширения {source.suffix}'
+        try:
+            original = identity(source, self.folder)
+            while True:
+                dialog.setLabelText(message)
+                if not dialog.exec():
+                    return
+                if self.recording or self.permission_pending or source != self.recordings.selected:
+                    return
+                try:
+                    target = destination(source, dialog.textValue())
+                    break
+                except FileExistsError:
+                    message = 'Такое имя уже занято. Выберите другое.'
+                except ValueError as error:
+                    message = str(error)
+        except OSError:
+            self._status('Не удалось проверить запись. Проверьте доступ к папке.', error=True)
+            self.recordings.refresh()
+            return
+        finally:
+            dialog.deleteLater()
+        if target.name == source.name:
+            return
+
+        resume = self.player.path == source and self.player.finish_at is None
+        if self.player.path == source:
+            frame, paused = self.player.position, self.player.paused
+            self._stop_playback()
+        selected = source
+        try:
+            rename_take(source, target, self.folder, original)
+            selected = target
+            self._status('Запись переименована.')
+        except FileExistsError:
+            self._status('Такое имя уже занято.', error=True)
+        except OSError:
+            self._status('Не удалось переименовать запись. Проверьте файл и доступ к папке.', error=True)
+        self.recordings.refresh(select=selected)
+        if resume:
+            try:
+                if selected is target or identity(source, self.folder) == original:
+                    self.player.play(selected, frame=frame, paused=paused)
+            except (OSError, miniaudio.MiniaudioError):
+                self._status('Не удалось продолжить прослушивание записи.', error=True)
+        self._update_playback_controls()
+
     def _delete_take(self):
         path = self.recordings.selected
         if not path or self.recording or self.permission_pending:
@@ -630,7 +715,7 @@ class DictorWindow(QWidget):
         active = self.monitor.device is not None
         self.output.setEnabled(not active and not self.permission_pending)
         self.listen.setEnabled(not self.permission_pending and self.output.currentIndex() >= 0)
-        self.updates_button.setEnabled(not busy)
+        self.updates_button.setEnabled(not busy and not self.transcript)
         self.plugins.setEnabled(not busy)
         self.mic_box.setEnabled(not busy and not active)
         self.refresh_button.setEnabled(not busy and not active)
@@ -643,7 +728,18 @@ class DictorWindow(QWidget):
             self.recording is not None or self.permission_pending,
         )
 
+        if self.transcript:
+            self.recordings.transcribe_button.setText('Открыть расшифровку')
+            if self.recordings.selected == self.transcript.path:
+                self.recordings.rename_button.setEnabled(False)
+                self.recordings.delete_button.setEnabled(False)
+        else:
+            self.recordings.transcribe_button.setText('Расшифровать')
+
     def closeEvent(self, event):
+        if self.transcript and not self.transcript.close():
+            event.ignore()
+            return
         self.closing = True
         self._mute()
         if self.recording is not None:

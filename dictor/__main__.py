@@ -21,6 +21,7 @@ def main():
         from .smoke import run
         return run(app)
     window = DictorWindow()
+    window.setWindowIcon(app.windowIcon())
     window.show()
     return app.exec()
 

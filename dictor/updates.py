@@ -16,7 +16,7 @@ from PySide6.QtCore import QThread, Signal, QUrl, QProcess, QStandardPaths
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDialog, QLabel, QProgressBar, QPushButton, QVBoxLayout
 
-VERSION = '0.2.3'
+VERSION = '0.2.4'
 REPO = 'mdosuzhev/dictor_pj'
 API = f'https://api.github.com/repos/{REPO}/releases/latest'
 ASSETS = {'win32': 'Dictor-Windows-x64-Setup.exe', 'darwin': 'Dictor-macOS-arm64.dmg'}

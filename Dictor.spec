@@ -3,7 +3,7 @@ import runpy
 runpy.run_path('build_icons.py')
 
 mac = sys.platform == 'darwin'
-analysis = Analysis(['run_dictor.py'], datas=[('Dictor.png', '.')], hiddenimports=['_cffi_backend'])
+analysis = Analysis(['run_dictor.py'], datas=[('Dictor.png', '.'), ('Dictor.ico', '.')], hiddenimports=['_cffi_backend'])
 pyz = PYZ(analysis.pure)
 exe = EXE(
     pyz, analysis.scripts, [], exclude_binaries=True, name='Dictor', console=False,

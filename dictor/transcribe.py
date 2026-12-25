@@ -1,0 +1,187 @@
+"""Local Whisper inference. Network functions only receive fixed public dependencies."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import wave
+import zipfile
+
+import certifi
+import miniaudio
+
+from .trash import identity
+
+MODEL_ROOT = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/'
+MODELS = {
+    'Small · стандарт': ('ggml-small-q5_1.bin', 190085487, 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'),
+    'Medium · качество': ('ggml-medium-q5_0.bin', 539212467, '19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f'),
+    'Base · быстро': ('ggml-base-q5_1.bin', 59707625, '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898'),
+}
+CUDA = ('whisper-cublas-12.4.0-bin-x64.zip', 459854042,
+        'c12a563333d3c3707be70754dc0e87c1cb58aa6333a87055bbcf9b524488dfb0')
+ENGINE_ROOT = 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/'
+CPU = (Path(sys.executable).parent if getattr(sys, 'frozen', False)
+       else Path(__file__).resolve().parent.parent) / 'whisper' / 'whisper-cli.exe'
+
+
+class Cancelled(Exception):
+    pass
+
+
+def check(cancel):
+    if cancel():
+        raise Cancelled()
+
+
+def has_cuda():
+    if sys.platform != 'win32':
+        return False
+    import ctypes
+    try:
+        cuda = ctypes.WinDLL('nvcuda.dll', winmode=0x800)
+        count = ctypes.c_int()
+        return cuda.cuInit(0) == 0 and cuda.cuDeviceGetCount(ctypes.byref(count)) == 0 and count.value > 0
+    except (OSError, AttributeError):
+        return False
+
+
+def ensure_file(folder, url, spec, report, cancel, allow_download):
+    name, size, digest = spec
+    target = folder / name
+    check(cancel)
+    if target.exists() and not target.is_symlink() and target.stat().st_size == size:
+        report('Проверяю SHA-256…', -1)
+        with target.open('rb') as src:
+            if hashlib.file_digest(src, 'sha256').hexdigest() == digest:
+                return target
+    if not allow_download:
+        raise RuntimeError('Файл модели повреждён или отсутствует. Выберите повторную загрузку.')
+    partial = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
+            partial = Path(out.name)
+            sha = hashlib.sha256()
+            label = 'CUDA' if spec == CUDA else 'Whisper'
+            report('Подключение · ' + label, -1)
+            context = ssl.create_default_context(cafile=certifi.where())
+            with urllib.request.urlopen(url + name, timeout=25, context=context) as response:
+                last = -1
+                while block := response.read(256 * 1024):
+                    check(cancel)
+                    if out.tell() + len(block) > size:
+                        raise ValueError()
+                    sha.update(block)
+                    out.write(block)
+                    percent = out.tell() * 100 // size
+                    if percent != last:
+                        report(f'{label} · {out.tell()/1e6:.1f} из {size/1e6:.1f} МБ', percent)
+                        last = percent
+            if out.tell() != size or sha.hexdigest() != digest:
+                raise ValueError()
+        check(cancel)
+        partial.replace(target)
+        return target
+    except (OSError, ValueError) as exc:
+        raise RuntimeError('Не удалось загрузить и проверить файл. Проверьте сеть и место на диске.') from exc
+    finally:
+        if partial:
+            partial.unlink(missing_ok=True)
+
+
+def prepare_audio(source, output, cancel):
+    stream = miniaudio.stream_file(str(source), nchannels=1, sample_rate=16000, frames_to_read=16384)
+    try:
+        with wave.open(str(output), 'wb') as wav:
+            wav.setparams((1, 2, 16000, 0, 'NONE', ''))
+            for block in stream:
+                check(cancel)
+                wav.writeframesraw(block.tobytes())
+    finally:
+        stream.close()
+
+
+def gpu_cli(archive, work, cancel):
+    # Only extract the pinned, verified distribution into this job's private directory.
+    with zipfile.ZipFile(archive) as z:
+        for item in z.infolist():
+            name = Path(item.filename).name
+            if item.filename != 'Release/' + name or not (name.endswith('.dll') or name == 'whisper-cli.exe'):
+                continue
+            with z.open(item) as src, (work / name).open('xb') as dst:
+                while chunk := src.read(1024 * 1024):
+                    check(cancel)
+                    dst.write(chunk)
+    return work / 'whisper-cli.exe'
+
+
+def recognize(exe, work, model, lang, gpu, report, cancel):
+    label = 'Распознаю · ' + ('NVIDIA' if gpu else 'CPU')
+    report(label, -1)
+    output = 'cuda' if gpu else 'cpu'
+    args = [str(exe), '-m', '../' + model.name, '-f', 'input.wav', '-l', lang,
+            '-pp', '-nt', '-otxt', '-of', output, '-t', str(min(4, max(1, (os.cpu_count() or 2)//2)))]
+    if not gpu:
+        args.append('-ng')
+    check(cancel)
+    log_path = work / (output + '.log')
+    with log_path.open('wb') as log, log_path.open('rb') as reader:
+        with subprocess.Popen(args, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=log, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as proc:
+            try:
+                while proc.poll() is None:
+                    check(cancel)
+                    for line in reader.readlines():
+                        match = re.search(rb'progress =\s*(\d+)%', line)
+                        if match:
+                            report(label, min(99, int(match[1])))
+                    time.sleep(.15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            check(cancel)
+            if proc.returncode:
+                raise RuntimeError('Whisper не смог обработать запись. Попробуйте модель Base.')
+    return (work / (output + '.txt')).read_text(encoding='utf-8').strip()
+
+
+def transcribe(source, original, cache, spec, lang, gpu, downloads, report, cancel):
+    cache.mkdir(parents=True, exist_ok=True)
+    model = ensure_file(cache, MODEL_ROOT, spec, report, cancel, spec in downloads)
+    with tempfile.TemporaryDirectory(dir=cache) as temp:
+        work = Path(temp)
+        if original != identity(source, source.parent):
+            raise RuntimeError('Запись изменилась. Выберите файл заново.')
+        report('Подготавливаю звук…', -1)
+        prepare_audio(source, work / 'input.wav', cancel)
+        if gpu:
+            try:
+                archive = ensure_file(cache, ENGINE_ROOT, CUDA, report, cancel, CUDA in downloads)
+                report('Подготавливаю CUDA…', -1)
+                exe = gpu_cli(archive, work, cancel)
+                return recognize(exe, work, model, lang, True, report, cancel)
+            except (OSError, RuntimeError, zipfile.BadZipFile):
+                report('Не удалось использовать NVIDIA. Перехожу на CPU.', -1)
+        return recognize(CPU, work, model, lang, False, report, cancel)
+
+
+def save_text(path, text, overwrite=False):
+    if not overwrite:
+        with path.open('x', encoding='utf-8') as out:
+            out.write(text)
+        return
+    if path.is_symlink() or not path.is_file():
+        raise OSError('Invalid text file')
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w', encoding='utf-8') as out:
+        pending = Path(out.name)
+        out.write(text)
+    try:
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
