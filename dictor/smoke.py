@@ -33,7 +33,7 @@ def check_window(window, folder, alternate):
     assert not panel.play_button.isEnabled()
     assert window.microphones
     window.mic_box.setCurrentIndex(1)
-    assert not window.listen.isChecked() and window.preset.currentIndex() == 0
+    assert not window.listen.isChecked() and window.plugins.preset.currentIndex() == 0
     with patch.object(window.audio, 'playback', side_effect=miniaudio.MiniaudioError('offline')):
         window.listen.click()
         assert not window.listen.isChecked() and not window.preview and not window.monitor.device
@@ -41,10 +41,22 @@ def check_window(window, folder, alternate):
     assert window.listen.isChecked() and window.preview
     window.listen.click()
     assert not window.listen.isChecked() and not window.preview and not window.monitor.device
-    window.preset.setCurrentIndex(2)
+    assert not window.plugins.isVisible()
+    window.plugin_button.click()
+    assert window.plugins.isVisible()
+    window.plugins.preset.setCurrentIndex(2)
     window.listen.click()
     assert window.preview and window.monitor.device, window.status.text()
     yield from wait_for(lambda: window.preview.frames > 1000)
+    window.plugins.switches['eq'].click()
+    window.plugins.sliders['eq'][1].setValue(4)
+    assert window.preview_config['eq'] == (0, 4, 0)
+    window.plugins.resets['eq'].click()
+    assert window.preview_config['eq'] == (0, 0, 0)
+    window.plugins.switches['eq'].click()
+    assert 'eq' not in window.preview_config
+    window.plugin_button.click()
+    assert not window.plugins.isVisible()
     assert not items() and 'без записи' in window.state.text()
     window.volume.setValue(30)
     assert window.monitor.volume == .3
@@ -56,6 +68,7 @@ def check_window(window, folder, alternate):
         else:
             QTest.keyClick(window, Qt.Key.Key_F9)
         assert window.recording is not None, window.status.text()
+        assert not window.plugins.isEnabled()
         if index == 1:
             window.listen.click()
             assert window.monitor.device

@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (
     QSlider, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
-from .voice import PRESETS
+from .voice import Voice
+from .plugins import Plugins
 from .audio import Monitor, AudioSystem, CaptureUnavailable, Player, Recording
 from .files import BITRATE, FORMATS, RATE
 from .recordings import RecordingsPanel
@@ -223,11 +224,10 @@ class DictorWindow(QWidget):
         settings_row.addLayout(format_column)
         layout.addLayout(settings_row)
         voice = QHBoxLayout()
-        self.preset = ChevronBox()
-        self.preset.addItems(list(PRESETS))
-        self.preset.setToolTip('Речь — фильтр низких частот, компрессор и лимитер.\n'
-                               'Шумная комната — дополнительно приглушает паузы.')
-        voice.addWidget(self.preset, 1)
+        self.plugins = Plugins()
+        self.plugins.hide()
+        columns.addWidget(self.plugins, 2)
+        self.plugins.changed.connect(self._effects_changed)
         self.listen = QPushButton('🎧  Слышать себя')
         self.listen.setCheckable(True)
         self.listen.clicked.connect(self._listen)
@@ -275,6 +275,10 @@ class DictorWindow(QWidget):
         actions.addStretch()
         actions.addWidget(self.open_button)
         layout.addLayout(actions)
+        self.plugin_button = QPushButton('Добавить плагины')
+        self.plugin_button.setCheckable(True)
+        self.plugin_button.toggled.connect(self._show_plugins)
+        layout.addWidget(self.plugin_button)
 
         self.status = QLabel(objectName='status', wordWrap=True, textFormat=Qt.TextFormat.PlainText)
         self.status.setMinimumHeight(36)
@@ -308,6 +312,25 @@ class DictorWindow(QWidget):
         self.settings.setValue('microphone/id', self.preferred_mic)
         self.settings.setValue('microphone/name', self.preferred_name)
         self.settings.sync()
+
+    def _show_plugins(self, show):
+        if show:
+            self.compact_width = self.width()
+            self.resize(self.width() + 330, self.height())
+        self.plugins.setVisible(show)
+        if not show:
+            self.layout().activate()
+            self.resize(self.compact_width, self.height())
+        self._effects_changed()
+
+    def _effects_changed(self):
+        config = self.plugins.config()
+        count = len(config)
+        label = 'Скрыть плагины' if self.plugin_button.isChecked() else 'Добавить плагины'
+        self.plugin_button.setText(f'{label} · {count}' if count else label)
+        if self.preview and self.preview_config != config:
+            self.preview_config = config
+            self.preview.voice = Voice(config)
 
     def _updates(self):
         if not QDesktopServices.openUrl(QUrl('https://github.com/mdosuzhev/dictor_pj/releases/latest')):
@@ -461,15 +484,16 @@ class DictorWindow(QWidget):
                 self._status('Выберите выход наушников.', error=True)
                 return
             if self._open_output():
+                self.preview_config = self.plugins.config()
                 self.preview = Recording(self.audio, self.microphones.get(self.preferred_mic),
-                                         None, '', self.preset.currentText(), self.monitor)
+                                         None, '', self.plugins.config(), self.monitor)
                 self.preview.start()
             return
         self.clock.setText('00:00')
         self._status('')
         self.recording = Recording(self.audio, self.microphones.get(self.preferred_mic),
                                    self.folder, self.format_box.currentData(),
-                                   self.preset.currentText(), self.monitor)
+                                   self.plugins.config(), self.monitor)
         self.recording.start()
         self._update_controls()
 
@@ -574,7 +598,7 @@ class DictorWindow(QWidget):
         active = self.monitor.device is not None
         self.output.setEnabled(not active and not self.permission_pending)
         self.listen.setEnabled(not self.permission_pending and self.output.currentIndex() >= 0)
-        self.preset.setEnabled(not busy and not active)
+        self.plugins.setEnabled(not busy)
         self.mic_box.setEnabled(not busy and not active)
         self.refresh_button.setEnabled(not busy and not active)
         self._update_playback_controls()

@@ -116,4 +116,4 @@ jobs:
           test -s Dictor-Windows-x64-Setup.exe
           test -s Dictor-macOS-arm64.dmg
           sha256sum *.exe *.dmg > SHA256SUMS.txt
-          gh release create v0.2.2 *.exe *.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.2" --notes "«Слышать себя» включается одним нажатием без подтверждения. Наушники и обработка речи. Закройте Dictor и запустите Setup на Windows или перенесите приложение из DMG в Applications с заменой на Mac. Нет доверенной подписи Windows и нотарификации Apple. Возможны предупреждения SmartScreen и Gatekeeper."
+          gh release create v0.2.2 *.exe *.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Dictor 0.2.2" --notes "«Слышать себя» включается одним нажатием без подтверждения. В панели «Добавить плагины» доступны пресеты, спектральное шумоподавление, трёхполосный эквалайзер, срез низких частот, гейт, компрессор и лимитер. Закройте Dictor и запустите Setup на Windows или перенесите приложение из DMG в Applications с заменой на Mac. Нет доверенной подписи Windows и нотарификации Apple. Возможны предупреждения SmartScreen и Gatekeeper."

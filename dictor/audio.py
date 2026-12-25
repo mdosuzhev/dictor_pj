@@ -182,6 +182,7 @@ class Recording:
                 self._write(writer, self.packets.get_nowait())
             if writer is None:
                 return RecordingResult(interrupted=interrupted)
+            self._deliver(writer, self.voice.finish())
             if interrupted and not writer.frames:
                 raise CaptureUnavailable()
             return RecordingResult(writer.finish(), interrupted)
@@ -202,7 +203,11 @@ class Recording:
         return self.overrun.is_set() or self.device_stopped.is_set()
 
     def _write(self, writer: TakeWriter, samples) -> None:
-        samples = self.voice.process(samples)
+        self._deliver(writer, self.voice.process(samples))
+
+    def _deliver(self, writer, samples):
+        if not len(samples):
+            return
         if self.monitor:
             self.monitor.feed(samples)
         if writer:

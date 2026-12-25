@@ -40,3 +40,36 @@ class VoiceTests(unittest.TestCase):
         monitor.volume = 0
         self.assertEqual(stream.send(2), bytes(4))
         self.assertEqual(writer.getvalue(), data.tobytes())
+
+    def test_eq_bands(self):
+        import numpy as np
+        for index, freq in enumerate((50, 1200, 12000)):
+            source = (3000 * np.sin(2*np.pi*freq*np.arange(24000)/48000)).astype('int16')
+            for db in (6, -6):
+                bands = [0, 0, 0]
+                bands[index] = db
+                out = Voice({'eq': bands}).process(source)
+                gain = np.std(out[12000:]) / np.std(source[12000:])
+                self.assertAlmostEqual(20*np.log10(gain), db, delta=.35)
+            self.assertEqual(Voice({'eq': (0, 0, 0)}).process(source).tobytes(), source.tobytes())
+
+    def test_noise_during_voiced_signal(self):
+        import numpy as np
+        x = np.arange(96000)
+        clean = 5500*np.sin(2*np.pi*300*x/48000) + 2500*np.sin(2*np.pi*900*x/48000)
+        clean[:24000] = 0
+        mix = (clean + np.random.default_rng(5).normal(0, 700, len(x))).astype('int16')
+        voice = Voice({'noise': (80,)})
+        output = array('h')
+        for i in range(0, len(mix), 317):
+            output.extend(voice.process(mix[i:i+317]))
+        output.extend(voice.finish())
+        self.assertEqual(len(output), len(mix))
+        self.assertLess(np.std((output - clean)[48000:]), 500)
+        self.assertGreater(np.std(output[48000:]), .9*np.std(clean[48000:]))
+
+    def test_tail_and_block_boundaries(self):
+        for count in (1, 479, 480, 481, 9000):
+            data = self.tone(2000)[:count]
+            voice = Voice({'noise': (0,)})
+            self.assertEqual(voice.process(data) + voice.finish(), data)
